@@ -488,6 +488,7 @@ async fn lifecycle(f: &Fixture) {
     )
     .await;
     vault.reject_foreign_membership(f, receipt.account_id, other.membership.id).await;
+    vault.reject_foreign_admission(f, receipt.account_id, &unrelated).await;
     let creation_confirmation = call(
         f,
         &a,

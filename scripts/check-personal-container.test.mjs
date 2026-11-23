@@ -1089,6 +1089,8 @@ test("actual SQLite recovery inspection preserves old rows and requires the curr
       "organization_auth_connection_activations",
       "organization_auth_connection_receipts",
       "organization_auth_connections",
+      "organization_shared_vault_admissions",
+      "organization_shared_vault_key_evidence",
       "organization_shared_vault_recipients",
       "organization_shared_vaults",
     ]) {
@@ -1113,6 +1115,8 @@ test("actual SQLite recovery inspection preserves old rows and requires the curr
       "organization_auth_connections",
       "account_browser_families",
       "organization_user_ca_krl_activation",
+      "organization_shared_vault_admissions",
+      "organization_shared_vault_key_evidence",
       "organization_shared_vault_recipients",
       "organization_shared_vaults",
     ]) {

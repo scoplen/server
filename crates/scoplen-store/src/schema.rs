@@ -769,10 +769,187 @@ const ORGANIZATION_SHARED_VAULT_RECIPIENTS: TableSpec = TableSpec {
             target_column: "account_id",
         },
     ],
-    indexes: &[IndexSpec {
-        name: "organization_shared_vault_recipients_membership",
-        columns: &["organization_id", "membership_id"],
-    }],
+    indexes: &[
+        IndexSpec {
+            name: "organization_shared_vault_recipients_membership",
+            columns: &["organization_id", "membership_id"],
+        },
+        IndexSpec {
+            name: "organization_shared_vault_recipient_exact",
+            columns: &["vault_id", "account_id", "membership_id"],
+        },
+    ],
+};
+
+const ORGANIZATION_SHARED_VAULT_ADMISSIONS: TableSpec = TableSpec {
+    name: "organization_shared_vault_admissions",
+    columns: &[
+        ColumnSpec {
+            name: "vault_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "account_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "membership_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "admission_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[
+        ForeignKey {
+            source_column: "vault_id",
+            target_table: "organization_shared_vault_recipients",
+            target_column: "vault_id",
+        },
+        ForeignKey {
+            source_column: "account_id",
+            target_table: "organization_shared_vault_recipients",
+            target_column: "account_id",
+        },
+        ForeignKey {
+            source_column: "membership_id",
+            target_table: "organization_shared_vault_recipients",
+            target_column: "membership_id",
+        },
+    ],
+    indexes: &[],
+};
+
+const ORGANIZATION_SHARED_VAULT_KEY_EVIDENCE: TableSpec = TableSpec {
+    name: "organization_shared_vault_key_evidence",
+    columns: &[
+        ColumnSpec {
+            name: "vault_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "account_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "epoch",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "admission_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "operation",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "author_account_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "author_membership_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "author_key_revision",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "author_signing_key",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "author_kem_key",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "recipient_key_revision",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "recipient_signing_key",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "recipient_kem_key",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "authority_receipt",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[
+        ForeignKey {
+            source_column: "vault_id",
+            target_table: "organization_shared_vault_admissions",
+            target_column: "vault_id",
+        },
+        ForeignKey {
+            source_column: "account_id",
+            target_table: "organization_shared_vault_admissions",
+            target_column: "account_id",
+        },
+        ForeignKey {
+            source_column: "admission_id",
+            target_table: "organization_shared_vault_admissions",
+            target_column: "admission_id",
+        },
+        ForeignKey {
+            source_column: "vault_id",
+            target_table: "sync_vault_member_keys",
+            target_column: "vault_id",
+        },
+        ForeignKey {
+            source_column: "account_id",
+            target_table: "sync_vault_member_keys",
+            target_column: "account_id",
+        },
+        ForeignKey {
+            source_column: "epoch",
+            target_table: "sync_vault_member_keys",
+            target_column: "epoch",
+        },
+    ],
+    indexes: &[],
 };
 
 const SYNC_PERSONAL_VAULTS: TableSpec = TableSpec {
@@ -4556,6 +4733,8 @@ const TABLES: &[TableSpec] = &[
     SYNC_VAULTS,
     ORGANIZATION_SHARED_VAULTS,
     ORGANIZATION_SHARED_VAULT_RECIPIENTS,
+    ORGANIZATION_SHARED_VAULT_ADMISSIONS,
+    ORGANIZATION_SHARED_VAULT_KEY_EVIDENCE,
     SYNC_PERSONAL_VAULTS,
     SYNC_VAULT_MEMBERS,
     SYNC_VAULT_MEMBER_KEYS,
@@ -5207,6 +5386,7 @@ mod tests {
                 "../migrations/sqlite/20261123070000_organization_auth_link_comparison_keys.sql"
             ),
             include_str!("../migrations/sqlite/20261124000000_organization_shared_vaults.sql"),
+            include_str!("../migrations/sqlite/20261124010000_shared_vault_key_evidence.sql"),
         ]
         .join("\n")
     }
@@ -5262,6 +5442,7 @@ mod tests {
                 "../migrations/postgres/20261123070000_organization_auth_link_comparison_keys.sql"
             ),
             include_str!("../migrations/postgres/20261124000000_organization_shared_vaults.sql"),
+            include_str!("../migrations/postgres/20261124010000_shared_vault_key_evidence.sql"),
         ]
         .join("\n")
     }
