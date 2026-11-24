@@ -27,6 +27,7 @@ use scoplen_crypto::{
 };
 use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
 use scoplen_store::organizations::OrganizationStoreError;
+use scoplen_store::sync::VERSION_RETENTION_DAYS;
 use scoplen_sync::http::shared_vault_candidate_router;
 
 const CREATE: &str = "/sync/v1/vaults";
@@ -288,7 +289,8 @@ macro_rules! candidate {
         let creator = named_account("shared-vault-owner", &account_key(), &recipient);
         let recipient_root = Ed25519SigningKey::from_bytes(&[8; 32]).expect("recipient signing key");
         let named = named_account("shared-vault-recipient", &recipient_root, &second_recipient);
-        for account in [&creator, &named] {
+        let outsider = named_account("shared-vault-outsider", &recipient_root, &second_recipient);
+        for account in [&creator, &named, &outsider] {
             let mut tx = store.pool().begin().await.expect("Account fixture transaction");
             scoplen_store::account_bootstrap::$bootstrap(&mut tx, ORIGIN, account_id_ceiling, account, 1)
                 .await.expect("named Account bootstrap");
@@ -328,6 +330,7 @@ macro_rules! candidate {
         });
         let token = issue_token(address, device).await;
         let foreign = issue_token(address, foreign_device).await;
+        let outsider_token = issue_token(address, outsider.device_id).await;
         let principal = store
             .current_device_principal(device.into_bytes())
             .await
@@ -639,6 +642,8 @@ macro_rules! candidate {
         let evidence = device_request(address, &foreign, "GET", &author_path, &[]).await;
         assert_eq!(evidence.status, 200);
         assert!(evidence.headers.contains("cache-control: no-store"));
+        problem(&device_request(address, &outsider_token, "GET", &author_path, &[]).await,
+            404, "sync.object_not_found");
         let proof = SyncSharedObjectAuthor::from_cbor(&evidence.body).expect("historical writer proof");
         assert_eq!(proof.writer_membership, organization.membership.id);
         assert_eq!(proof.writer_account_signing_key, author.signing_key);
@@ -834,6 +839,31 @@ macro_rules! candidate {
         assert!(ciphertext.decrypt(vault, credential.id, &key, &device_key().public_key_sec1()).is_err());
         assert!(ciphertext.decrypt(vault, credential.id, &next_key, &device_key().public_key_sec1()).is_err());
         assert_eq!(ciphertext.decrypt(vault, credential.id, &final_key, &device_key().public_key_sec1()).expect("decrypt current epoch"), credential);
+        let previous_written_at: i64 = sqlx::query_scalar(
+            "SELECT written_at_ms FROM sync_object_versions WHERE vault_id=$1 AND sequence=1"
+        ).bind(vault.as_bytes().as_slice()).fetch_one(store.pool()).await.expect("previous write time");
+        let purge_at = previous_written_at + VERSION_RETENTION_DAYS * 24 * 60 * 60 * 1_000 + 1;
+        let retention = store.purge_sync_history_for_worker(vault.into_bytes(), purge_at)
+            .await.expect("apply production history retention");
+        assert_eq!(retention.pruned_versions, 1);
+        assert_eq!(retention.purge_horizon, 1);
+        problem(&device_request(address, &token, "GET", &author_path, &[]).await,
+            404, "sync.object_not_found");
+        let remaining_proofs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM organization_shared_object_author_evidence WHERE vault_id=$1 AND object_id=$2"
+        ).bind(vault.as_bytes().as_slice()).bind(credential.id.as_bytes().as_slice())
+            .fetch_one(store.pool()).await.expect("only current proof remains");
+        assert_eq!(remaining_proofs, 1);
+        let fresh_author_path = format!("{history_path}/2/author");
+        let evidence = device_request(address, &token, "GET", &fresh_author_path, &[]).await;
+        assert_eq!(evidence.status, 200);
+        let fresh_proof = SyncSharedObjectAuthor::from_cbor(&evidence.body).expect("current author proof");
+        let fresh_context = SharedObjectAuthorityContext { sequence: 2, epoch: 3, ..author_context };
+        let still_readable = fresh_proof.authority_receipt.open(
+            fresh_context, &author.signing_key, &fresh_proof.device_certificate,
+            &page.changes[0].payload, &trusted_audit, &final_key,
+        ).expect("retention preserves the current verified Credential");
+        assert_eq!(still_readable, credential);
         let denied = device_request(address, &foreign, "POST", &objects_path, &fresh_write).await;
         problem(&denied, 404, "sync.object_not_found");
         let fresh_roster = device_request(address, &token, "GET", &roster_path, &[]).await;
