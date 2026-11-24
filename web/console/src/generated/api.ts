@@ -1,4 +1,4 @@
-// Source: https://raw.githubusercontent.com/scoplen/proto/c1c935d78318ce2ce62c05b6a0a448e98d852cae/crates/scoplen-api/openapi/types.ts
+// Source: https://raw.githubusercontent.com/scoplen/proto/275c80707b3ccd27d2998417a59e03d2cd055e26/crates/scoplen-api/openapi/types.ts
 // SPDX-License-Identifier: Apache-2.0
 // Generated from v1.yaml by the Scoplen OpenAPI generator.
 
@@ -354,6 +354,29 @@ export interface OrganizationLinkAttempt extends OrganizationLinkAttemptFields {
 export interface OrganizationLinkAttemptStarted extends OrganizationLinkAttemptFields {
   status: "pending"; authorization_url: string;
 }
+export interface OrganizationDeviceProofStartRequest { device_id: string; }
+export interface OrganizationProofDevice { id: string; display_name: string; enrolled_at: string; }
+export interface OrganizationProofDevicePage extends OrganizationLinkContext {
+  items: OrganizationProofDevice[]; next_cursor: string | null; authorization_url?: never; proof_expires_at?: never;
+}
+interface OrganizationDeviceProofFields extends OrganizationLinkContext {
+  id: string; device_id: string; link_id: string; connection_revision: string; expires_at: string;
+}
+export type OrganizationDeviceProofAttempt = OrganizationDeviceProofFields & (
+  { status: "pending" | "failed"; proof_expires_at?: never; authorization_url?: never } |
+  { status: "verified"; proof_expires_at: string; authorization_url?: never }
+);
+export interface OrganizationDeviceProofStarted extends OrganizationDeviceProofFields {
+  status: "pending"; authorization_url: string; proof_expires_at?: never;
+}
+export interface OrganizationAuthGovernanceEnable {
+  connection_revision: string;
+  api_key: string;
+}
+export type OrganizationAuthGovernanceSetting = { organization_id: string; revision: string } & (
+  { status: "enabled" | "needs_review"; connection_revision: string; application_id: string; installation_id: string } |
+  { status: "disabled"; connection_revision: null; application_id: null; installation_id: null }
+);
 // END GENERATED OrganizationMemberLink
 // BEGIN GENERATED AccessRequests
 export interface AccessRequestFields { host: string; remote_user: string; duration_seconds: number; reason: string; }
@@ -1021,7 +1044,7 @@ export type AccountBrowserLogoutRequest = OperatorLogoutRequest;
 export type AccountBrowserLogoutResponse = OperatorLogoutResponse;
 export type AccountBrowserRefreshResponse = BrowserAuthTokenResponse & { access_token: `ab1_${string}`; expires_in: 600; admission_token?: never; snapshot?: never };
 export type AccountBrowserPasswordLoginResponse = AccountBrowserRefreshResponse & { refresh_expires_in: 2592000 };
-export const initialAccountBrowserScope = "access-requests:decide access-requests:read access-requests:write account:read audit:read auth-connection:manage auth-drafts:manage auth-links:self auth-links:withdraw auth-test:run inventory:read inventory:write orgs:create orgs:read orgs:write policies:read policies:write teams:join teams:manage" as const;
+export const initialAccountBrowserScope = "access-requests:decide access-requests:read access-requests:write account:read audit:read auth-connection:manage auth-drafts:manage auth-governance:manage auth-links:self auth-links:withdraw auth-proof:establish auth-test:run inventory:read inventory:write orgs:create orgs:read orgs:write policies:read policies:write teams:join teams:manage" as const;
 export const accountBrowserOperations = [
   {
     "method": "GET",
@@ -1686,6 +1709,62 @@ export const accountBrowserOperations = [
     "path": "/api/v1/orgs/{org}/members/{membership}/auth-link",
     "scopes": [
       "auth-links:withdraw"
+    ],
+    "writerReceipt": false
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/orgs/{org}/auth-proof/devices",
+    "scopes": [
+      "auth-proof:establish"
+    ],
+    "writerReceipt": false
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/orgs/{org}/auth-proof/attempts",
+    "scopes": [
+      "auth-proof:establish"
+    ],
+    "writerReceipt": false
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/orgs/{org}/auth-proof/attempts/{attempt}",
+    "scopes": [
+      "auth-proof:establish"
+    ],
+    "writerReceipt": false
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/orgs/{org}/auth-proof/attempts/{attempt}",
+    "scopes": [
+      "auth-proof:establish"
+    ],
+    "writerReceipt": false
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/orgs/{org}/auth-governance",
+    "scopes": [
+      "auth-governance:manage"
+    ],
+    "writerReceipt": false
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/orgs/{org}/auth-governance",
+    "scopes": [
+      "auth-governance:manage"
+    ],
+    "writerReceipt": false
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/orgs/{org}/auth-governance",
+    "scopes": [
+      "auth-governance:manage"
     ],
     "writerReceipt": false
   }
