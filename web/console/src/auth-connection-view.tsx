@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { AuthConnectionActions } from "./auth-connection.ts";
+import { AuthGovernancePanel } from "./auth-governance-view.tsx";
 import { Field } from "./editors.tsx";
 import { requestFeedback } from "./feedback.ts";
 import type {
@@ -57,6 +58,9 @@ type Action =
   | "recover"
   | "discard";
 
+type GovernanceAction =
+  "governance-read" | "governance-enable" | "governance-disable";
+
 export function AuthConnectionPanel({
   api,
   organization,
@@ -76,7 +80,10 @@ export function AuthConnectionPanel({
   const controller = useRef<AuthConnectionActions | null>(null);
   const running = useRef(false);
   const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<{ error: unknown; action: Action }>();
+  const [failure, setFailure] = useState<{
+    error: unknown;
+    action: Action | GovernanceAction;
+  }>();
   const [suspension, setSuspension] = useState<string>();
   const [discarding, setDiscarding] = useState(false);
   const [, refresh] = useState(0);
@@ -119,7 +126,7 @@ export function AuthConnectionPanel({
   }, [actions, candidate, waiting]);
 
   async function run(
-    action: Action,
+    action: Action | GovernanceAction,
     execute: (workflow: AuthConnectionActions) => void | Promise<void>,
   ) {
     const workflow = controller.current;
@@ -147,7 +154,7 @@ export function AuthConnectionPanel({
     action,
     error,
   }: {
-    action: Action;
+    action: Action | GovernanceAction;
     error: unknown;
   }) {
     if (error instanceof RequestFailure) {
@@ -168,6 +175,24 @@ export function AuthConnectionPanel({
         return t(
           "Review the current connection and draft before continuing.",
           "继续之前请核对当前连接和草案。",
+        );
+      if (error.code === "governance_review_required")
+        return t(
+          "Read the connection and certificate governance again before making this change.",
+          "更改前请重新检查连接和证书治理设置。",
+        );
+      if (error.code === "invalid_governance_key")
+        return t(
+          "Enter the dedicated application API key exactly as issued by Auth.",
+          "请按 Auth 签发的原样输入专用应用 API 密钥。",
+        );
+      if (
+        error.code === "policy.denied" &&
+        (action === "governance-enable" || action === "governance-disable")
+      )
+        return t(
+          "Check current Owner access and sign in to Scoplen with your password again. To enable governance, use the key restricted to this connection's Auth Space.",
+          "请检查当前所有者权限，并重新使用 Scoplen 密码登录。启用治理时，请使用仅限此连接所选 Auth Space 的密钥。",
         );
     }
     return requestFeedback(error, t);
@@ -488,6 +513,33 @@ export function AuthConnectionPanel({
             </div>
           </form>
         )}
+      <AuthGovernancePanel
+        connection={current}
+        setting={actions?.governance}
+        disabled={
+          blocked ||
+          Boolean(candidate) ||
+          Boolean(pending) ||
+          waiting ||
+          Boolean(suspension)
+        }
+        onRead={() =>
+          void run("governance-read", async (workflow) => {
+            await workflow.readCurrent();
+            await workflow.readGovernance();
+          })
+        }
+        onEnable={(revision, key) =>
+          void run("governance-enable", (workflow) =>
+            workflow.enableGovernance(revision, key),
+          )
+        }
+        onDisable={(revision) =>
+          void run("governance-disable", (workflow) =>
+            workflow.disableGovernance(revision),
+          )
+        }
+      />
     </section>
   );
 }

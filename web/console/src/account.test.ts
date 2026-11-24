@@ -337,6 +337,7 @@ test("only exact provider ceremony starts accept callback cookies in Account tra
   );
   await client.signIn("qa.owner", password());
   const root = `/api/v1/orgs/${org}/auth-connection`;
+  const governance = `/api/v1/orgs/${org}/auth-governance`;
   const activations = `${root}/activations`;
   const attempt = `${activations}/019a0000-0000-7000-8000-000000000002`;
   const draftTest = `${root}-draft/test-login`;
@@ -370,6 +371,9 @@ test("only exact provider ceremony starts accept callback cookies in Account tra
     ["DELETE", attempt, false],
     ["POST", `${attempt}/confirm`, false],
     ["POST", `${root}/suspend`, false],
+    ["GET", governance, false],
+    ["PUT", governance, false],
+    ["DELETE", governance, false],
   ] as const;
   const requests: Array<{ url: string; init?: RequestInit }> = [];
   mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {

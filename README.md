@@ -544,7 +544,14 @@ login issuer, `origin` to its canonical HTTPS server-plane origin without a trai
 slash, `addresses` to the allowed CIDRs, and `ca_certificate` to a PEM file if required.
 Run `spl-server --validate-config` on the same settings used by all API replicas.
 
-An Owner with a fresh native Account-browser session and `auth-governance:manage`
+In the team Console, open **SSH certificate governance** in the Auth connection panel.
+Read the current status, then review the selected Auth Space and enter its dedicated
+application API key to require Auth for certificate issuance. Changes require a current
+Owner who signed in to Scoplen with their password within the last five minutes. If the
+login connection is replaced or suspended, read the governance status again. The
+requirement stays in effect until an Owner verifies a new key or explicitly removes it.
+
+An Owner with a native Account-browser session and `auth-governance:manage`
 can read or change `/api/v1/orgs/{org}/auth-governance`. Enable it with a `PUT` containing
 the reviewed active login `connection_revision` and a dedicated Auth `api_key`. Use
 `If-None-Match: *` for initial enablement and the current strong `If-Match` for

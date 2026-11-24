@@ -102,6 +102,140 @@ const missing = () => new RequestFailure("organization.not_found", 404);
 const lost = () =>
   new RequestFailure("organization.commit_outcome_unknown", 503, true, true);
 
+const governancePath = `/api/v1/orgs/${org}/auth-governance`;
+const dedicatedKey = "ply_sk_fixture.disposable";
+function governance(
+  revision: string,
+  status: "enabled" | "needs_review" | "disabled",
+  connection = activated,
+): ApiResponse {
+  return {
+    etag: `"${revision}"`,
+    value: {
+      organization_id: org,
+      revision,
+      status,
+      connection_revision: status === "disabled" ? null : connection,
+      application_id: status === "disabled" ? null : "app_fixture",
+      installation_id: status === "disabled" ? null : "ins_fixture",
+    },
+  };
+}
+
+test("Owner enables governance for the reviewed active connection with an exact empty-slot condition", async () => {
+  const { actions, calls, responses } = fixture();
+  await assert.rejects(actions.enableGovernance(activated, dedicatedKey), {
+    code: "governance_review_required",
+  });
+  responses.push(
+    resource(activated, "active"),
+    missing(),
+    governance(id("8"), "enabled"),
+  );
+  await actions.readCurrent();
+  await actions.readGovernance();
+  await assert.rejects(actions.enableGovernance(replaced, dedicatedKey), {
+    code: "governance_review_required",
+  });
+  await assert.rejects(actions.enableGovernance(activated, "unrecognized"), {
+    code: "invalid_governance_key",
+  });
+  await actions.enableGovernance(activated, dedicatedKey);
+  assert.deepEqual(
+    calls.map(({ method, path }) => [method, path]),
+    [
+      ["GET", base],
+      ["GET", governancePath],
+      ["PUT", governancePath],
+    ],
+  );
+  assert.equal(calls[2].options?.ifNoneMatch, "*");
+  assert.equal(calls[2].options?.key, undefined);
+  assert.deepEqual(calls[2].options?.body, {
+    connection_revision: activated,
+    api_key: dedicatedKey,
+  });
+  assert.equal(actions.governance?.status, "enabled");
+  assert.ok(!JSON.stringify(actions.governance).includes(dedicatedKey));
+});
+
+test("precondition failure or a lost governance response requires a fresh read before any retry", async () => {
+  for (const failure of [
+    new RequestFailure("organization.precondition_failed", 412),
+    lost(),
+  ]) {
+    const { actions, calls, responses } = fixture();
+    responses.push(
+      resource(activated, "active"),
+      governance(id("8"), "enabled"),
+      failure,
+    );
+    await actions.readCurrent();
+    await actions.readGovernance();
+    await assert.rejects(
+      actions.enableGovernance(activated, dedicatedKey),
+      failure,
+    );
+    assert.equal(actions.governance, undefined);
+    await assert.rejects(actions.enableGovernance(activated, dedicatedKey), {
+      code: "governance_review_required",
+    });
+    assert.equal(calls.filter(({ method }) => method === "PUT").length, 1);
+    assert.equal(calls[2].options?.etag, `"${id("8")}"`);
+  }
+});
+
+test("a suspended connection retains its requirement, which an Owner can explicitly remove", async () => {
+  const { actions, calls, responses } = fixture();
+  responses.push(
+    resource(suspended, "suspended"),
+    governance(id("8"), "needs_review"),
+  );
+  await actions.readCurrent();
+  await actions.readGovernance();
+  assert.equal(actions.governance?.status, "needs_review");
+  await assert.rejects(actions.enableGovernance(suspended, dedicatedKey), {
+    code: "governance_review_required",
+  });
+  await assert.rejects(actions.disableGovernance(id("9")), {
+    code: "governance_review_required",
+  });
+  responses.push(
+    { value: undefined, etag: null },
+    governance(id("9"), "disabled"),
+  );
+  await actions.disableGovernance(id("8"));
+  assert.deepEqual(calls[2], {
+    method: "DELETE",
+    path: governancePath,
+    options: { etag: `"${id("8")}"`, success: 204 },
+  });
+  assert.equal(calls[3].method, "GET");
+  assert.equal(actions.governance?.status, "disabled");
+});
+
+test("a foreign, stale or malformed governance response supplies no authority", async () => {
+  const { actions, responses, calls } = fixture();
+  const expected = governance(id("8"), "enabled");
+  responses.push({ ...expected, etag: `"${id("9")}"` });
+  await assert.rejects(actions.readGovernance(), { code: "invalid_response" });
+  assert.throws(() =>
+    calls[0].options?.decode?.('{"revision":"one","revision":"two"}'),
+  );
+  responses.push(
+    resource(activated, "active"),
+    missing(),
+    governance(id("8"), "enabled", replaced),
+  );
+  await actions.readCurrent();
+  await actions.readGovernance();
+  await assert.rejects(actions.enableGovernance(activated, dedicatedKey), {
+    code: "invalid_response",
+    changed: true,
+  });
+  assert.equal(actions.governance, undefined);
+});
+
 test("initial activation starts once, verifies the exact candidate and confirms with the original empty-slot condition", async () => {
   const { actions, calls, responses } = fixture();
   const proof = candidate();
