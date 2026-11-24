@@ -530,6 +530,38 @@ macro_rules! shared_vaults {
                 Ok(recipient)
             }
 
+            /// Read the current public keys of a distinct active teammate using a native Device.
+            ///
+            /// # Errors
+            /// Rejects malformed identifiers, expired Device authority and unavailable publications.
+            pub async fn teammate_key_publication(
+                &self, expected: &CurrentPrincipal, expires_at: u64,
+                organization: Uuid, membership: Uuid,
+            ) -> Result<SyncVaultRecipient, Error> {
+                if organization.get_version_num() != 7 || membership.get_version_num() != 7 {
+                    return Err(Error::InvalidRequest);
+                }
+                let mut tx = self.pool.begin_with($begin).await?;
+                $lock(&mut tx, &expected.account_id, false).await?;
+                $actor(&mut tx, expected, expires_at).await?;
+                Self::lock_team(&mut tx, organization).await?;
+                let row = sqlx::query::<$db>(
+                    "SELECT m.id,m.account_id,b.revision,i.account_signing_public_key,i.account_kem_public_key
+                     FROM organization_memberships m
+                     JOIN organization_memberships caller
+                       ON caller.organization_id=m.organization_id AND caller.account_id=$3 AND caller.status='active'
+                     JOIN sync_account_key_bundles b ON b.account_id=m.account_id
+                     JOIN identity_accounts i ON i.account_id=m.account_id
+                     WHERE m.id=$1 AND m.organization_id=$2 AND m.status='active' AND m.account_id<>caller.account_id",
+                ).bind(membership.as_bytes().as_slice()).bind(organization.as_bytes().as_slice())
+                 .bind(expected.account_id.as_slice()).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
+                let recipient = Self::shared_vault_recipient_from_row(&row)?;
+                recipient.validate_for_membership(membership).map_err(|_| Error::StorageUnavailable)?;
+                $actor(&mut tx, expected, expires_at).await?;
+                tx.commit().await?;
+                Ok(recipient)
+            }
+
             async fn shared_vault_recipient_in_team(
                 tx: &mut Transaction<'_, $db>, organization: Uuid, membership: Uuid,
             ) -> Result<SyncVaultRecipient, Error> {

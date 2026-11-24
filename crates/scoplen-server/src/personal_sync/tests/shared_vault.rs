@@ -19,6 +19,7 @@ use scoplen_crypto::{
     SharedVaultWrapOperation, SharedVaultWrapParty, TeamInvitationPassword, VaultKey,
 };
 use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
+use scoplen_store::organizations::OrganizationStoreError;
 use scoplen_sync::http::shared_vault_candidate_router;
 
 const CREATE: &str = "/sync/v1/vaults";
@@ -304,6 +305,12 @@ macro_rules! candidate {
             &invitee, expires, ORIGIN, organization.id, invitation_id, Uuid::now_v7(),
             &TeamInvitationAcceptRequest { password },
         ).await.expect("native team admission").membership_id;
+        let verified_peer = store.teammate_key_publication(&invitee, expires, organization.id, organization.membership.id)
+            .await.expect("an invited member can verify keys before receiving the Shared vault");
+        assert_eq!(verified_peer.account_id, account);
+        assert_eq!(verified_peer.recipient_key_revision, 1);
+        assert_eq!(verified_peer.signing_public_key, author.signing_key);
+        assert_eq!(verified_peer.kem_public_key, kem_key);
         let prospective_path = format!("{roster_path}/{member_id}");
         let denied = device_request(address, &foreign, "GET", &roster_path, &[]).await;
         problem(&denied, 403, "policy.denied");
@@ -538,6 +545,10 @@ macro_rules! candidate {
         let member = store.read_team_member(&principal, expires, organization.id, member_id).await.expect("current member version");
         store.change_team_member(&principal, expires, organization.id, member_id, &member.etag, true, false, None)
             .await.expect("native member withdrawal");
+        assert_eq!(store.teammate_key_publication(&invitee, expires, organization.id, organization.membership.id).await,
+            Err(OrganizationStoreError::NotFound));
+        assert_eq!(store.teammate_key_publication(&principal, expires, organization.id, member_id).await,
+            Err(OrganizationStoreError::NotFound));
         let revoked = device_request(address, &foreign, "GET", &keys_path, &[]).await;
         problem(&revoked, 404, "sync.object_not_found");
         for path in [&changes_path, &snapshot_path, &history_path] {
