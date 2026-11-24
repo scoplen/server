@@ -1099,6 +1099,26 @@ async fn await_restart(directory: &Path) -> Result<()> {
 }
 
 pub(super) async fn verify(
+    https: Https,
+    with_team: bool,
+    restart_directory: Option<PathBuf>,
+    deadline: Duration,
+) -> Result<()> {
+    // Poll the nested TLS and crypto futures on a runtime worker. The Windows
+    // executable's main thread reserves only 1 MiB of stack in debug builds.
+    tokio::spawn(async move {
+        tokio::time::timeout(
+            deadline,
+            Box::pin(exchange_accounts(&https, with_team, restart_directory.as_deref())),
+        )
+        .await
+        .map_err(|_| "Account check exceeded its deadline; abandon this fixture")?
+    })
+    .await
+    .map_err(|_| "Account verifier task ended unexpectedly")?
+}
+
+async fn exchange_accounts(
     https: &Https,
     with_team: bool,
     restart_directory: Option<&Path>,

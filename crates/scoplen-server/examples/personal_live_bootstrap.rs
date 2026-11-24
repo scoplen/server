@@ -223,16 +223,8 @@ async fn run(command: Command) -> Result<()> {
                 &directory.join("account-check.started"),
                 "One attempt only; discard this fixture after any failure.",
             )?;
-            tokio::time::timeout(
-                Duration::from_secs(240),
-                Box::pin(account::verify(
-                    &https,
-                    with_team,
-                    across_restart.then_some(directory.as_path()),
-                )),
-            )
-            .await
-            .map_err(|_| "Account check exceeded its deadline; abandon this fixture")??;
+            let restart_directory = across_restart.then(|| directory.clone());
+            account::verify(https, with_team, restart_directory, Duration::from_secs(240)).await?;
             write_private(
                 &directory.join("account-acceptance.json"),
                 "{\"account_password_sync_verified\":true,\"account_credential_sync_verified\":true,\"account_credential_isolation_verified\":true}",
@@ -295,12 +287,7 @@ async fn run(command: Command) -> Result<()> {
             let prefix =
                 if passphrase_failure { "daily-passphrase-failure" } else { "daily-failure" };
             write_private(&directory.join(format!("{prefix}.started")), "One attempt only.")?;
-            tokio::time::timeout(
-                Duration::from_secs(120),
-                Box::pin(account::verify(&https, false, None)),
-            )
-            .await
-            .map_err(|_| "daily failure check exceeded its deadline; abandon this fixture")??;
+            account::verify(https, false, None, Duration::from_secs(120)).await?;
             write_private(
                 &directory.join(format!("{prefix}-acceptance.json")),
                 "{\"daily_failure_public_sync_verified\":true}",
