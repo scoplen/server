@@ -33,15 +33,20 @@ async fn issue(
     .await
 }
 
-struct CertificateCase {
+pub(in super::super) struct CertificateCase {
     org: Uuid,
-    key: Uuid,
-    request: CertificateIssuanceRequest,
-    ca: scoplen_api::user_ca::UserCaResource,
+    pub(in super::super) key: Uuid,
+    pub(in super::super) request: CertificateIssuanceRequest,
+    pub(in super::super) ca: scoplen_api::user_ca::UserCaResource,
 }
 
 impl CertificateCase {
-    async fn setup(f: &Fixture, owner: &Actor, org: Uuid, requires_sso: bool) -> Self {
+    pub(in super::super) async fn setup(
+        f: &Fixture,
+        owner: &Actor,
+        org: Uuid,
+        requires_sso: bool,
+    ) -> Self {
         let ca = user_ca::provision(f, owner, org).await;
         let host = create_asset(
             f,
@@ -65,7 +70,7 @@ impl CertificateCase {
         }
     }
 
-    async fn issue(&self, tls: &TlsFixture, actor: &Actor) -> Reply {
+    pub(in super::super) async fn issue(&self, tls: &TlsFixture, actor: &Actor) -> Reply {
         issue(
             tls,
             &actor.registration.device,

@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use reqwest::{Client, header};
+use scoplen_api::auth_connection::ConnectionResource;
 use scoplen_api::auth_connection_draft::test_login::{
     DraftLoginAttempt, DraftLoginCredentials, DraftLoginStarted, DraftLoginStatus,
 };
@@ -15,6 +16,8 @@ use zeroize::{Zeroize as _, Zeroizing};
 use super::member_link::{confirm_link, metadata, start_link};
 use super::*;
 use crate::{EnterpriseIdentitySettings, TrustedIssuerSettings};
+
+mod governed;
 
 #[derive(Deserialize)]
 struct IssuerFixture {
@@ -58,16 +61,20 @@ impl IssuerFixture {
         serde_json::from_slice(&bytes).expect("parse the issuer fixture")
     }
 
-    // Drive Auth's public same-origin interaction API until the hosted pages are available.
-    async fn authorize(&self, login: &LoginFixture, authorization_url: &[u8]) -> Zeroizing<String> {
+    fn browser_client(&self) -> Client {
         let ca = std::fs::read(&self.ca_certificate).expect("read the issuer CA");
-        let client = Client::builder()
+        Client::builder()
             .no_proxy()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .tls_certs_merge([reqwest::Certificate::from_pem(&ca).expect("parse the issuer CA")])
             .build()
-            .expect("build the browser test client");
+            .expect("build the browser test client")
+    }
+
+    // Drive Auth's public same-origin interaction API until the hosted pages are available.
+    async fn authorize(&self, login: &LoginFixture, authorization_url: &[u8]) -> Zeroizing<String> {
+        let client = self.browser_client();
         let endpoint =
             url::Url::parse(std::str::from_utf8(authorization_url).expect("OIDC URL is UTF-8"))
                 .expect("parse OIDC URL");
@@ -190,6 +197,19 @@ async fn activation(
     let draft = save_draft(&tls, &browser, org, &fixture.issuer).await;
     test_draft_login(f, &tls, fixture, login_fixture, &owner, &browser, &draft).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
+    activate_connection(&tls, fixture, login_fixture, &browser, &draft).await;
+    link_member(f, &tls, fixture, member_login, &owner, org).await;
+    assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
+}
+
+async fn activate_connection(
+    tls: &TlsFixture,
+    fixture: &IssuerFixture,
+    login_fixture: &LoginFixture,
+    browser: &Browser,
+    draft: &DraftResource,
+) -> ConnectionResource {
+    let org = draft.organization_id;
     let candidate = ActivationCandidate {
         draft_generation: draft.id,
         space_id: fixture.space_id.clone(),
@@ -208,7 +228,7 @@ async fn activation(
     let path = format!("/api/v1/orgs/{org}/auth-connection/activations");
     let condition = ("If-None-Match", "*");
     let reply =
-        send(&tls, &browser, "POST", &path, &start_headers(condition), candidate.as_bytes()).await;
+        send(tls, browser, "POST", &path, &start_headers(condition), candidate.as_bytes()).await;
     assert_eq!(reply.status, 201);
     let start = ActivationStarted::from_http_json(
         &reply.body,
@@ -225,12 +245,12 @@ async fn activation(
     .unwrap();
     let cookie =
         reply.header("set-cookie").expect("Scoplen callback cookie").split(';').next().unwrap();
-    verify_callback(&tls, fixture, login_fixture, &start.authorization_url, cookie).await;
+    verify_callback(tls, fixture, login_fixture, &start.authorization_url, cookie).await;
     let installed =
-        confirm(&tls, &browser, &start.attempt, condition, &Uuid::now_v7().to_string()).await;
-    assert_eq!(connection(&installed, org, ConnectionStatus::Active).target, target);
-    link_member(f, &tls, fixture, member_login, &owner, org).await;
-    assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
+        confirm(tls, browser, &start.attempt, condition, &Uuid::now_v7().to_string()).await;
+    let active = connection(&installed, org, ConnectionStatus::Active);
+    assert_eq!(active.target, target);
+    active
 }
 
 async fn test_draft_login(

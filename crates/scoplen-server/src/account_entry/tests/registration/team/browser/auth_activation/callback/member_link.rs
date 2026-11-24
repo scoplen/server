@@ -9,7 +9,7 @@ use scoplen_api::member_link::{
 use super::*;
 
 mod conflicts;
-mod device_proof;
+pub(super) mod device_proof;
 mod suspension;
 
 #[cfg(feature = "postgres-integration")]
