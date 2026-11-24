@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use reqwest::{Client, header};
-use scoplen_api::auth_connection_draft::test_login::DraftLoginCredentials;
+use scoplen_api::auth_connection_draft::test_login::{
+    DraftLoginAttempt, DraftLoginCredentials, DraftLoginStarted, DraftLoginStatus,
+};
 use scoplen_api::member_link::{LinkMembership, MemberLink, SelfLinkStatus};
 use serde::Deserialize;
 use serde_json::json;
@@ -23,7 +25,9 @@ struct IssuerFixture {
     client_id: String,
     client_secret: String,
     sqlite_login: LoginFixture,
+    sqlite_member_login: LoginFixture,
     postgres_login: LoginFixture,
+    postgres_member_login: LoginFixture,
 }
 
 impl Drop for IssuerFixture {
@@ -158,7 +162,12 @@ async fn verify_callback(
     check_callback(&callback, Some(cookie.split_once('=').unwrap().0));
 }
 
-async fn activation(f: &Fixture, fixture: &IssuerFixture, login_fixture: &LoginFixture) {
+async fn activation(
+    f: &Fixture,
+    fixture: &IssuerFixture,
+    login_fixture: &LoginFixture,
+    member_login: &LoginFixture,
+) {
     let tls = TlsFixture::start_with_enterprise_identity(
         f,
         EnterpriseIdentitySettings {
@@ -176,6 +185,8 @@ async fn activation(f: &Fixture, fixture: &IssuerFixture, login_fixture: &LoginF
     let browser = login(f, &owner.registration).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
     let draft = save_draft(&tls, &browser, org, &fixture.issuer).await;
+    test_draft_login(f, &tls, fixture, login_fixture, &owner, &browser, &draft).await;
+    assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
     let candidate = ActivationCandidate {
         draft_generation: draft.id,
         space_id: fixture.space_id.clone(),
@@ -215,8 +226,81 @@ async fn activation(f: &Fixture, fixture: &IssuerFixture, login_fixture: &LoginF
     let installed =
         confirm(&tls, &browser, &start.attempt, condition, &Uuid::now_v7().to_string()).await;
     assert_eq!(connection(&installed, org, ConnectionStatus::Active).target, target);
-    link_member(f, &tls, fixture, login_fixture, &owner, org).await;
+    link_member(f, &tls, fixture, member_login, &owner, org).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
+}
+
+async fn test_draft_login(
+    f: &Fixture,
+    tls: &TlsFixture,
+    fixture: &IssuerFixture,
+    login_fixture: &LoginFixture,
+    owner: &Actor,
+    browser: &Browser,
+    draft: &DraftResource,
+) {
+    let org = draft.organization_id;
+    let team_revision = f.revision(org).await;
+    let audits_before = f.count("SELECT count(*) FROM audit_events").await;
+    let path = format!("/api/v1/orgs/{org}/auth-connection-draft/test-login");
+    let credentials = DraftLoginCredentials {
+        client_id: SecretVec::new(fixture.client_id.as_bytes().to_vec()),
+        client_secret: SecretVec::new(fixture.client_secret.as_bytes().to_vec()),
+    }
+    .to_json()
+    .unwrap();
+    let reply = send(
+        tls,
+        browser,
+        "POST",
+        &path,
+        &start_headers(("If-Match", &draft.etag())),
+        credentials.as_bytes(),
+    )
+    .await;
+    assert_eq!(reply.status, 201);
+    let started = DraftLoginStarted::from_http_json(
+        &reply.body,
+        (org, draft.id),
+        &draft.issuer,
+        reply.header("cache-control"),
+        reply.header("pragma"),
+    )
+    .unwrap();
+    let cookie = reply.header("set-cookie").expect("draft test cookie");
+    assert!(cookie.starts_with("__Host-spl-auth-test="));
+    verify_callback(
+        tls,
+        fixture,
+        login_fixture,
+        &started.authorization_url,
+        cookie.split(';').next().unwrap(),
+    )
+    .await;
+
+    let status_path = format!("{path}/{}", started.attempt.id);
+    let other = login(f, &owner.registration).await;
+    send(tls, &other, "GET", &status_path, &[], &[]).await.problem(
+        404,
+        "organization.not_found",
+        false,
+    );
+    let verified = send(tls, browser, "GET", &status_path, &[], &[]).await;
+    assert_eq!(verified.status, 200);
+    let attempt = DraftLoginAttempt::from_http_json(
+        &verified.body,
+        (org, draft.id, started.attempt.id),
+        verified.header("cache-control"),
+        verified.header("pragma"),
+    )
+    .unwrap();
+    assert_eq!(attempt.status, DraftLoginStatus::Verified);
+    assert_eq!(f.count("SELECT count(*) FROM audit_events").await, audits_before + 2);
+    assert_eq!(f.count("SELECT count(*) FROM organization_auth_links").await, 0);
+    let current =
+        send(tls, browser, "GET", &format!("/api/v1/orgs/{org}/auth-connection"), &[], &[]).await;
+    current.problem(404, "organization.not_found", false);
+    assert_eq!(f.revision(org).await, team_revision);
 }
 
 async fn link_member(
@@ -288,7 +372,7 @@ async fn sqlite_deployed_issuer_native_boundary() {
     let directory = directory();
     let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("owned SQLite");
     let f = Fixture::start(AuthBackend::Sqlite(Arc::new(store)), directory).await;
-    activation(&f, &fixture, &fixture.sqlite_login).await;
+    activation(&f, &fixture, &fixture.sqlite_login, &fixture.sqlite_member_login).await;
     f.close().await;
 }
 
@@ -299,7 +383,7 @@ async fn postgres_deployed_issuer_native_boundary() {
     let fixture = IssuerFixture::load();
     let (store, admin, schema, _) = crate::account_entry::tests::postgres_fixture().await;
     let f = Fixture::start(AuthBackend::Postgres(Arc::new(store)), directory()).await;
-    activation(&f, &fixture, &fixture.postgres_login).await;
+    activation(&f, &fixture, &fixture.postgres_login, &fixture.postgres_member_login).await;
     f.close().await;
     crate::account_entry::tests::postgres_cleanup(admin, schema).await;
 }
