@@ -6,13 +6,15 @@ use std::{
     path::Path,
 };
 
-use reqwest::{Client, StatusCode, Url, header};
+use reqwest::{RequestBuilder, StatusCode, Url, header};
 use serde::{Deserialize, de::DeserializeOwned};
+use uuid::{Uuid, Variant};
 use zeroize::Zeroizing;
 
 use crate::diagnostic_http::{diagnostic_client, read_body, request_failure};
 
 const CHECK_PERMISSION: &str = "auth.authz:check";
+const HOST_PERMISSION: &str = "scoplen.ssh:issue_certificate";
 const INPUT_LIMIT: usize = 1_024;
 const RESPONSE_LIMIT: usize = 65_536;
 
@@ -48,10 +50,18 @@ struct Envelope<T> {
     next_cursor: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CheckResult {
+    decision: String,
+    decision_id: String,
+    deny_code: Option<String>,
+}
+
 pub(super) async fn check(
     origin: &str,
     client_id: &str,
     space_id: &str,
+    probe_host: Option<&str>,
     ca: Option<&Path>,
 ) -> Result<String, &'static str> {
     let url = Url::parse(origin).map_err(|_| "provide the exact HTTPS server-plane origin.")?;
@@ -61,10 +71,20 @@ pub(super) async fn check(
     if !valid_id(space_id, "spc_") || client_id.is_empty() || client_id.len() > 512 {
         return Err("provide the exact selected Space ID and the reviewed OIDC client ID.");
     }
+    if probe_host.is_some_and(|value| {
+        Uuid::parse_str(value).map_or(true, |id| {
+            id.get_version_num() != 7
+                || id.get_variant() != Variant::RFC4122
+                || id.to_string() != value
+        })
+    }) {
+        return Err("provide the reviewed Host ID as a canonical lowercase UUIDv7.");
+    }
     let client = diagnostic_client(ca)?;
-    let authorization = read_authorization()?;
+    let (authorization, subject) = read_input(probe_host.is_some())?;
 
-    let key: Envelope<KeyIdentity> = get(&client, origin, "/server/v1/key", &authorization).await?;
+    let key: Envelope<KeyIdentity> =
+        exchange(client.get(format!("{origin}/server/v1/key")), &authorization).await?;
     if key.data.client_id != client_id || !valid_id(&key.data.application_id, "app_") {
         return Err("the API key does not belong to the reviewed OIDC application.");
     }
@@ -79,7 +99,8 @@ pub(super) async fn check(
     }
 
     let page: Envelope<Vec<Installation>> =
-        get(&client, origin, "/server/v1/installations?limit=100", &authorization).await?;
+        exchange(client.get(format!("{origin}/server/v1/installations?limit=100")), &authorization)
+            .await?;
     if page.next_cursor.is_some() {
         return Err("the provider did not return a complete installation result.");
     }
@@ -98,12 +119,52 @@ pub(super) async fn check(
             "the installation does not approve authorization checks in the selected Space.",
         );
     }
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "application_id": key.data.application_id,
         "installation_id": installation.id,
         "space_id": installation.space_id,
     });
+    if let Some(host) = probe_host {
+        let decision_id = probe_host_decision(
+            client.post(format!("{origin}/server/v1/authz/check")),
+            &authorization,
+            subject.as_str(),
+            host,
+            space_id,
+        )
+        .await?;
+        report["decision_id"] = decision_id.into();
+    }
     Ok(format!("{report:#}"))
+}
+
+async fn probe_host_decision(
+    request: RequestBuilder,
+    authorization: &header::HeaderValue,
+    subject: &str,
+    host: &str,
+    space: &str,
+) -> Result<String, &'static str> {
+    const INVALID: &str = "the Auth server plane returned an invalid decision.";
+    let payload = serde_json::json!({
+        "subject": {"user_id": subject},
+        "action": HOST_PERMISSION,
+        "resource": {"type": "scoplen_host", "id": host, "space_id": space},
+    });
+    let response: Envelope<CheckResult> = exchange(
+        request.header(header::CONTENT_TYPE, "application/json").body(payload.to_string()),
+        authorization,
+    )
+    .await?;
+    let decision = response.data;
+    if !valid_id(&decision.decision_id, "dec_") || response.next_cursor.is_some() {
+        return Err(INVALID);
+    }
+    match decision.decision.as_str() {
+        "allow" if decision.deny_code.is_none() => Ok(decision.decision_id),
+        "deny" => Err("Auth denied the reviewed Host decision."),
+        _ => Err(INVALID),
+    }
 }
 
 fn valid_id(value: &str, prefix: &str) -> bool {
@@ -113,41 +174,54 @@ fn valid_id(value: &str, prefix: &str) -> bool {
         })
 }
 
-fn read_authorization() -> Result<header::HeaderValue, &'static str> {
-    const INVALID: &str = "pipe one dedicated application API key to standard input.";
+fn read_input(probe: bool) -> Result<(header::HeaderValue, Zeroizing<String>), &'static str> {
+    let invalid = if probe {
+        "pipe the dedicated application API key and verified human account ID on separate input lines."
+    } else {
+        "pipe one dedicated application API key to standard input."
+    };
     let input = io::stdin();
     if input.is_terminal() {
-        return Err(INVALID);
+        return Err(invalid);
     }
     let mut bytes = Zeroizing::new(Vec::new());
-    input.take((INPUT_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|_| INVALID)?;
+    input.take((INPUT_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|_| invalid)?;
     if bytes.len() > INPUT_LIMIT {
-        return Err(INVALID);
+        return Err(invalid);
     }
-    let key = std::str::from_utf8(&bytes).map_err(|_| INVALID)?.trim_ascii();
-    let (prefix, secret) = key.split_once('.').ok_or(INVALID)?;
+    let input = std::str::from_utf8(&bytes).map_err(|_| invalid)?;
+    let (key, subject) = if probe {
+        let mut lines = input.lines();
+        let key = lines.next().ok_or(invalid)?;
+        let subject = lines.next().filter(|line| valid_id(line, "usr_")).ok_or(invalid)?;
+        if lines.next().is_some() {
+            return Err(invalid);
+        }
+        (key, subject)
+    } else {
+        (input.trim_ascii(), "")
+    };
+    let (prefix, secret) = key.split_once('.').ok_or(invalid)?;
     let valid_segment = |value: &str| {
         !value.is_empty()
             && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
     };
     if !prefix.strip_prefix("ply_sk_").is_some_and(valid_segment) || !valid_segment(secret) {
-        return Err(INVALID);
+        return Err(invalid);
     }
     let value = Zeroizing::new(format!("Bearer {key}"));
-    let mut authorization = header::HeaderValue::from_str(&value).map_err(|_| INVALID)?;
+    let mut authorization = header::HeaderValue::from_str(&value).map_err(|_| invalid)?;
     authorization.set_sensitive(true);
-    Ok(authorization)
+    Ok((authorization, Zeroizing::new(subject.to_owned())))
 }
 
-async fn get<T: DeserializeOwned>(
-    client: &Client,
-    origin: &str,
-    path: &str,
+async fn exchange<T: DeserializeOwned>(
+    request: RequestBuilder,
     authorization: &header::HeaderValue,
 ) -> Result<Envelope<T>, &'static str> {
-    let response = client
-        .get(format!("{origin}{path}"))
+    let response = request
         .header(header::ACCEPT, "application/json")
+        .header(header::ACCEPT_ENCODING, "identity")
         .header(header::AUTHORIZATION, authorization.clone())
         .send()
         .await
@@ -157,12 +231,18 @@ async fn get<T: DeserializeOwned>(
             "the Auth server plane did not accept the check; verify its origin and API key.",
         );
     }
-    if !response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    if response.headers().get_all(header::CONTENT_TYPE).iter().count() != 1
+        || !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+        || response
+            .headers()
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| value != "identity")
     {
         return Err("the Auth server plane did not return application/json.");
     }

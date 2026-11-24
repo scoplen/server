@@ -42,6 +42,9 @@ pub enum Command {
         /// Exact Auth Space for the selected Organization.
         #[arg(long)]
         space_id: String,
+        /// Probe this Host after preflight. Supply the verified account ID on the second input line.
+        #[arg(long)]
+        probe_host: Option<String>,
         /// Add a private PEM CA to system trust.
         #[arg(long)]
         ca_certificate: Option<PathBuf>,
@@ -56,9 +59,8 @@ pub async fn run(command: Command) -> ExitCode {
             )
         }
         Command::RegistrationSettings { config, issuer } => registration_settings(&config, &issuer),
-        Command::CheckGovernance { server_origin, client_id, space_id, ca_certificate } => {
-            governance::check(&server_origin, &client_id, &space_id, ca_certificate.as_deref()).await
-        }
+        Command::CheckGovernance { server_origin, client_id, space_id, probe_host, ca_certificate } =>
+            governance::check(&server_origin, &client_id, &space_id, probe_host.as_deref(), ca_certificate.as_deref()).await,
     };
     match result {
         Ok(report) => {

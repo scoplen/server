@@ -577,7 +577,14 @@ splctl auth check-governance --server-origin https://auth-server.example.org \
 
 `AUTH_KEY_FILE` is the path to the protected key supplied by the deployment operator. For a private
 CA, add `--ca-certificate` with its PEM path. A successful preflight prints the application,
-installation and Space IDs. Governance enablement and live authorization have their own checks.
+installation and Space IDs.
+
+To check a specific Host before enabling certificate governance, add `--probe-host "$HOST_ID"`.
+Supply two lines on standard input, the dedicated API key and the `usr_…` account ID from the
+reviewed human sign-in. The Host ID is the lowercase UUIDv7 from the selected Organization. In
+Auth, register `scoplen.ssh:issue_certificate` and grant it to the test account's human member in
+the selected Space. The probe checks that exact Host and Space online and includes `decision_id`
+on success. It leaves team policy and certificate issuance unchanged.
 
 ## Repository shape
 
