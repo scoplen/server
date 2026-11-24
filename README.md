@@ -609,6 +609,11 @@ Auth, register `scoplen.ssh:issue_certificate` and grant it to the test account'
 the selected Space. The probe checks that exact Host and Space online and includes `decision_id`
 on success. It leaves team policy and certificate issuance unchanged.
 
+Repeat `--probe-host` to review several Hosts in one call. The command checks up to
+100 distinct Hosts in the order supplied and prints their decision IDs only when Auth
+allows every Host. A partial, refused or unavailable result returns a failure without a
+decision report.
+
 ## Repository shape
 
 The Cargo workspace contains the server supervisor and one crate boundary for each server role.

@@ -28,17 +28,13 @@ const CLIENT: &str = "client-under-review";
 const SPACE: &str = "spc_Selected";
 
 async fn check(origin: &str, ca: &Path, input: &'static str) -> Output {
-    run_check(origin, ca, input, None).await
+    run_check(origin, ca, input, &[]).await
 }
 
-async fn run_check(
-    origin: &str,
-    ca: &Path,
-    input: &'static str,
-    host: Option<&'static str>,
-) -> Output {
+async fn run_check(origin: &str, ca: &Path, input: &'static str, hosts: &[&'static str]) -> Output {
     let origin = origin.to_owned();
     let ca = ca.to_owned();
+    let hosts = hosts.to_vec();
     tokio::task::spawn_blocking(move || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_splctl"));
         command
@@ -54,7 +50,7 @@ async fn run_check(
                 "--ca-certificate",
             ])
             .arg(ca);
-        if let Some(host) = host {
+        for host in hosts {
             command.args(["--probe-host", host]);
         }
         let mut child = command
@@ -230,7 +226,7 @@ async fn host_probe_requires_fresh_explicit_allow_and_hides_provider_data() {
     }).await;
     let origin = format!("https://127.0.0.1:{port}");
     let ca = directory.join("ca.pem");
-    let success = run_check(&origin, &ca, INPUT, Some(HOST)).await;
+    let success = run_check(&origin, &ca, INPUT, &[HOST]).await;
     assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
     let report: serde_json::Value = serde_json::from_slice(&success.stdout).unwrap();
     assert_eq!(
@@ -243,7 +239,7 @@ async fn host_probe_requires_fresh_explicit_allow_and_hides_provider_data() {
     for diagnostic in
         ["Auth denied", "did not accept", "did not accept", "invalid decision", "invalid decision"]
     {
-        let failed = run_check(&origin, &ca, INPUT, Some(HOST)).await;
+        let failed = run_check(&origin, &ca, INPUT, &[HOST]).await;
         let stderr = String::from_utf8(failed.stderr).unwrap();
         assert!(!failed.status.success() && failed.stdout.is_empty());
         assert!(stderr.contains(diagnostic), "{stderr}");
@@ -254,10 +250,98 @@ async fn host_probe_requires_fresh_explicit_allow_and_hides_provider_data() {
         (KEY, HOST),
         ("ply_sk_fixture.private-marker\nagt_Unexpected\n", HOST),
     ] {
-        let rejected = run_check(&origin, &ca, input, Some(host)).await;
+        let rejected = run_check(&origin, &ca, input, &[host]).await;
         assert!(!rejected.status.success() && rejected.stdout.is_empty());
     }
     assert_eq!(exchange_count.load(Ordering::SeqCst), 6);
+    server.abort();
+    fs::remove_file(ca).expect("remove fixture CA");
+    fs::remove_dir(directory).expect("remove fixture directory");
+}
+
+#[tokio::test]
+async fn batch_probe_requires_one_distinct_allow_per_host_in_order() {
+    const FIRST: &str = "01939234-5678-7abc-9def-0123456789ab";
+    const SECOND: &str = "01939234-5678-7abc-9def-0123456789ac";
+    const INPUT: &str = "ply_sk_fixture.private-marker\nusr_TestHuman\n";
+    let directory = std::env::temp_dir().join(format!("spl-batch-probe-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&directory).expect("fixture directory");
+    let reads = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let observed = Arc::clone(&reads);
+    let (port, server) = https::start(&directory, false, move |_| {
+        let key_reads = Arc::clone(&observed);
+        Router::new()
+            .route("/server/v1/key", get(move |headers: HeaderMap| {
+                check_server_plane_headers(&headers);
+                key_reads[0].fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Json(json!({"data": {
+                        "application_id": "app_Reviewed", "client_id": CLIENT,
+                        "grants": ["auth.authz:check"], "allow_subject_assertion": true,
+                        "restrict_to": [{"space_id": SPACE, "include_descendants": false}],
+                    }}))
+                }
+            }))
+            .route("/server/v1/installations", get(|headers: HeaderMap| async move {
+                check_server_plane_headers(&headers);
+                Json(json!({"data": [{
+                    "id": "ins_Selected", "application_id": "app_Reviewed", "space_id": SPACE,
+                    "scope": "space", "status": "active", "approved_permissions": ["auth.authz:check"],
+                }]}))
+            }))
+            .route("/server/v1/authz/batch-check", post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                check_server_plane_headers(&headers);
+                let item = |host| json!({
+                    "subject": {"user_id": "usr_TestHuman"}, "action": "scoplen.ssh:issue_certificate",
+                    "resource": {"type": "scoplen_host", "id": host, "space_id": SPACE},
+                });
+                assert_eq!(body, json!({"requests": [item(SECOND), item(FIRST)]}));
+                let attempt = observed[1].fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let allow = |id| json!({"decision": "allow", "decision_id": id});
+                    let first = allow("dec_A");
+                    let second = allow("dec_B");
+                    let denied = json!({"decision":"deny", "decision_id":"dec_Denied", "deny_code":"private-marker"});
+                    match attempt {
+                        0 => Json(json!({"data": [first, second]})).into_response(),
+                        1 => Json(json!({"data": [first]})).into_response(),
+                        2 => Json(json!({"data": [first.clone(), first]})).into_response(),
+                        3 => Json(json!({"data": [first, denied]})).into_response(),
+                        4 => Json(json!({"data": [first, second], "next_cursor": "private-marker"})).into_response(),
+                        5 => (StatusCode::SERVICE_UNAVAILABLE, "private-marker").into_response(),
+                        _ => panic!("unexpected batch"),
+                    }
+                }
+            }))
+    }).await;
+    let origin = format!("https://127.0.0.1:{port}");
+    let ca = directory.join("ca.pem");
+    let success = run_check(&origin, &ca, INPUT, &[SECOND, FIRST]).await;
+    assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&success.stdout).unwrap();
+    assert_eq!(
+        report["decisions"],
+        json!([
+            {"host_id": SECOND, "decision_id": "dec_A"}, {"host_id": FIRST, "decision_id": "dec_B"}
+        ])
+    );
+    for expected in [
+        "invalid decision",
+        "invalid decision",
+        "Auth denied",
+        "invalid decision",
+        "did not accept",
+    ] {
+        let failure = run_check(&origin, &ca, INPUT, &[SECOND, FIRST]).await;
+        assert!(!failure.status.success() && failure.stdout.is_empty());
+        let stderr = String::from_utf8(failure.stderr).unwrap();
+        assert!(stderr.contains(expected));
+        assert!(!stderr.contains("usr_TestHuman") && !stderr.contains("private-marker"));
+    }
+    let duplicate = run_check(&origin, &ca, INPUT, &[FIRST, FIRST]).await;
+    assert!(!duplicate.status.success() && duplicate.stdout.is_empty());
+    assert_eq!(reads[0].load(Ordering::SeqCst), 6);
+    assert_eq!(reads[1].load(Ordering::SeqCst), 6);
     server.abort();
     fs::remove_file(ca).expect("remove fixture CA");
     fs::remove_dir(directory).expect("remove fixture directory");
