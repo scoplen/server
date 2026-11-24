@@ -2,16 +2,20 @@
 
 use super::*;
 use scoplen_api::{
+    account_admission::AccountRegistrationPayload,
     organization::OrganizationCreateRequest,
     sync::{
         SyncAddVaultMemberRequest, SyncAddVaultMemberResponse, SyncCreateVaultRequest,
-        SyncCreateVaultResponse, SyncSharedVaultKeyDelivery, SyncVaultKey, SyncVaultRecipient,
+        SyncCreateVaultResponse, SyncPublishVaultEpochRequest, SyncPublishVaultEpochResponse,
+        SyncSharedVaultKeyDelivery, SyncVaultEpochWrap, SyncVaultKey, SyncVaultRecipient,
         SyncVaultRecipientsResponse, VaultKind,
     },
+    team::{TeamInvitationAcceptRequest, TeamInvitationCreateRequest, TeamRole},
 };
 use scoplen_crypto::{
-    AccountKemKeyPair, SharedVaultAuthorityContext, SharedVaultKeyWrap, SharedVaultWrapContext,
-    SharedVaultWrapOperation, SharedVaultWrapParty, VaultKey,
+    AccountKemKeyPair, PasswordArkWrap, PasswordBootstrapContext, PasswordSecrets, SecretBytes,
+    SecretVec, SharedVaultAuthorityContext, SharedVaultKeyWrap, SharedVaultWrapContext,
+    SharedVaultWrapOperation, SharedVaultWrapParty, TeamInvitationPassword, VaultKey,
 };
 use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
 use scoplen_sync::http::shared_vault_candidate_router;
@@ -47,28 +51,96 @@ fn signer(directory: &std::path::Path) -> LocalAuditSigner {
     LocalAuditSigner::load(path).expect("audit signer")
 }
 
+fn named_recipient() -> AccountRegistrationPayload {
+    let root = Ed25519SigningKey::from_bytes(&[8; 32]).expect("recipient signing key");
+    let identity = crate::test_legacy_identity::LegacyIdentity::new(&root, &device_key());
+    let username = "shared-vault-recipient";
+    let secrets = PasswordSecrets::create(
+        ORIGIN,
+        username,
+        SecretVec::new(b"named test recipient password".to_vec()),
+    )
+    .expect("recipient password artifacts");
+    let context = PasswordBootstrapContext::new(
+        secrets.context().clone(),
+        identity.account_id,
+        identity.personal_vault_id,
+        &identity.account_signing_public_key,
+        &identity.account_kem_public_key,
+        1,
+    )
+    .expect("bound Account context");
+    AccountRegistrationPayload {
+        operation_id: Uuid::now_v7(),
+        origin: ORIGIN.into(),
+        username: username.into(),
+        account_id: identity.account_id,
+        personal_vault_id: identity.personal_vault_id,
+        device_id: identity.device_certificate.device_id,
+        account_signing_public_key: identity.account_signing_public_key,
+        account_kem_public_key: identity.account_kem_public_key,
+        password_salt: *secrets.context().salt(),
+        verifier: *secrets.verifier().as_bytes(),
+        password_ark: PasswordArkWrap::seal(&secrets, &context, &SecretBytes::new([11; 32]))
+            .expect("bound password wrap")
+            .encode(),
+        device_certificate: identity.device_certificate.encode().expect("signed Device"),
+        key_bundle: identity.key_bundle_update.to_cbor().expect("signed bundle"),
+        personal_wrapped_key: identity
+            .wrapped_personal_vault_key
+            .try_into()
+            .expect("Personal wrap"),
+    }
+}
+
+fn epoch_request(
+    epoch: u32,
+    recipients: &[SharedVaultWrapContext],
+    key: &VaultKey,
+) -> SyncPublishVaultEpochRequest {
+    let mut wrapped_keys = recipients
+        .iter()
+        .map(|original| {
+            let context = SharedVaultWrapContext {
+                operation: SharedVaultWrapOperation::PublishEpoch,
+                epoch,
+                ..*original
+            };
+            let wrap =
+                SharedVaultKeyWrap::seal(&context, &account_key(), key).expect("signed epoch wrap");
+            SyncVaultEpochWrap {
+                account_id: context.recipient.account,
+                membership_id: context.recipient.membership,
+                recipient_key_revision: context.recipient.revision,
+                wrapped_vault_key: wrap.encode().to_vec(),
+            }
+        })
+        .collect::<Vec<_>>();
+    wrapped_keys.sort_by_key(|entry| entry.account_id);
+    SyncPublishVaultEpochRequest { epoch: u64::from(epoch), wrapped_keys }
+}
+
 macro_rules! candidate {
-    ($store:expr, $directory:expr, $seed:ident, $backend:ident) => {{
+    ($store:expr, $directory:expr, $seed:ident, $backend:ident, $bootstrap:ident) => {{
         let store = $store;
         let directory = $directory;
         let (account, device, personal) = $seed(store).await;
-        let (foreign_account, foreign_device, _) = $seed(store).await;
-        let recipient = AccountKemKeyPair::from_private_bytes(&[4; 32]).expect("Account KEM");
+        let account_id_ceiling = 32;
+        store.initialize_account_id_retention(account_id_ceiling)
+            .await.expect("fixture Account ID retention");
+        let named = named_recipient();
+        let (foreign_account, foreign_device) = (named.account_id, named.device_id);
+        let mut tx = store.pool().begin().await.expect("recipient fixture transaction");
+        scoplen_store::account_bootstrap::$bootstrap(&mut tx, ORIGIN, account_id_ceiling, &named, 1)
+            .await.expect("named Account bootstrap");
+        tx.commit().await.expect("recipient fixture commit");
+        let recipient = AccountKemKeyPair::from_private_bytes(&[6; 32]).expect("Account KEM");
         let kem_key: [u8; 32] = recipient.public_key().try_into().expect("X25519 public key");
         let second_recipient =
-            AccountKemKeyPair::from_private_bytes(&[6; 32]).expect("Second Account KEM");
-        for (id, key) in
-            [(account, recipient.public_key()), (foreign_account, second_recipient.public_key())]
-        {
-            sqlx::query(
-                "UPDATE identity_accounts SET account_kem_public_key=$1 WHERE account_id=$2",
-            )
-            .bind(key)
-            .bind(id.as_bytes().as_slice())
-            .execute(store.pool())
-            .await
-            .expect("fixture public Account KEM");
-        }
+            AccountKemKeyPair::from_private_bytes(&[4; 32]).expect("Second Account KEM");
+        sqlx::query("UPDATE identity_accounts SET account_kem_public_key=$1 WHERE account_id=$2")
+            .bind(kem_key.as_slice()).bind(account.as_bytes().as_slice())
+            .execute(store.pool()).await.expect("creator fixture public Account KEM");
         let principal = store
             .current_device_principal(device.into_bytes())
             .await
@@ -173,21 +245,27 @@ macro_rules! candidate {
         problem(&with_query, 400, "sync.invalid_request");
         let with_body = device_request(address, &token, "GET", &roster_path, b"not empty").await;
         problem(&with_body, 400, "sync.invalid_request");
-        let member_id = Uuid::now_v7();
-        let prospective_path = format!("{roster_path}/{member_id}");
-        let unavailable = device_request(address, &token, "GET", &prospective_path, &[]).await;
+        let unknown_path = format!("{roster_path}/{}", Uuid::now_v7());
+        let unavailable = device_request(address, &token, "GET", &unknown_path, &[]).await;
         problem(&unavailable, 404, "sync.object_not_found");
-        sqlx::query(
-            "INSERT INTO organization_memberships
-            (id,organization_id,account_id,status,roles_json,created_at_ms,updated_at_ms)
-            VALUES ($1,$2,$3,'active','[\"member\"]',1,1)",
-        )
-        .bind(member_id.as_bytes().as_slice())
-        .bind(organization.id.as_bytes().as_slice())
-        .bind(foreign_account.as_bytes().as_slice())
-        .execute(store.pool())
-        .await
-        .expect("prospective Membership");
+        let invitation_id = Uuid::now_v7();
+        let password = TeamInvitationPassword::generate().expect("test invitation password");
+        let invitation = TeamInvitationCreateRequest {
+            invitation_id,
+            recipient_username: named.username,
+            roles: vec![TeamRole::Member],
+            password_verifier: password.verifier(ORIGIN, &organization.id, &invitation_id)
+                .expect("invitation verifier"),
+        };
+        store.create_team_invitation(&principal, expires, organization.id, Uuid::now_v7(), &invitation)
+            .await.expect("native team invitation");
+        let invitee = store.current_device_principal(foreign_device.into_bytes())
+            .await.expect("current recipient Device").expect("active recipient Device");
+        let member_id = store.accept_team_invitation(
+            &invitee, expires, ORIGIN, organization.id, invitation_id, Uuid::now_v7(),
+            &TeamInvitationAcceptRequest { password },
+        ).await.expect("native team admission").membership_id;
+        let prospective_path = format!("{roster_path}/{member_id}");
         let denied = device_request(address, &foreign, "GET", &roster_path, &[]).await;
         problem(&denied, 403, "policy.denied");
         let prospective = device_request(address, &token, "GET", &prospective_path, &[]).await;
@@ -344,6 +422,76 @@ macro_rules! candidate {
         assert_eq!(event["action"], "organization.shared_vault_member_admitted");
         assert_eq!(event["recipient_membership_id"], member_id.to_string());
         assert_eq!(event["admission_id"], delivered_to_member.admission_id.to_string());
+        let epochs_path = format!("/sync/v1/vaults/{vault}/epochs");
+        let next_key = VaultKey::from_slice(&[9; 32]).expect("next fixture key");
+        let next_epoch = epoch_request(2, &[context, context_for_admission], &next_key);
+        let next_wire = next_epoch.to_cbor().expect("next epoch request");
+        let denied = device_request(address, &foreign, "POST", &epochs_path, &next_wire).await;
+        problem(&denied, 403, "policy.denied");
+        let incomplete = epoch_request(2, &[context], &next_key).to_cbor().expect("incomplete roster");
+        let denied = device_request(address, &token, "POST", &epochs_path, &incomplete).await;
+        problem(&denied, 409, "sync.conflict");
+        assert!(!ProblemDetails::from_cbor(&denied.body).expect("roster mismatch").retryable);
+        let mut stale = next_epoch.clone();
+        stale.wrapped_keys[0].recipient_key_revision += 1;
+        let denied = device_request(address, &token, "POST", &epochs_path, &stale.to_cbor().expect("stale publication")).await;
+        problem(&denied, 409, "sync.conflict");
+        let mut substituted = next_epoch.clone();
+        substituted.wrapped_keys.last_mut().expect("member wrap").wrapped_vault_key[80] ^= 1;
+        let denied = device_request(address, &token, "POST", &epochs_path, &substituted.to_cbor().expect("tampered publication")).await;
+        problem(&denied, 400, "sync.invalid_request");
+        let unchanged = device_request(address, &foreign, "GET", &keys_path, &[]).await;
+        assert_eq!(SyncSharedVaultKeyDelivery::from_cbor(&unchanged.body).expect("original key history").keys.len(), 1);
+        let published = device_request(address, &token, "POST", &epochs_path, &next_wire).await;
+        assert_eq!(published.status, 200);
+        SyncPublishVaultEpochResponse::from_cbor(&published.body).expect("epoch response")
+            .validate_for_request(&next_epoch).expect("exact epoch");
+        let duplicate = device_request(address, &token, "POST", &epochs_path, &next_wire).await;
+        problem(&duplicate, 409, "sync.conflict");
+        assert!(ProblemDetails::from_cbor(&duplicate.body).expect("stale epoch").retryable);
+        let current = device_request(address, &foreign, "GET", &keys_path, &[]).await;
+        let current = SyncSharedVaultKeyDelivery::from_cbor(&current.body).expect("published key history");
+        assert_eq!(current.admission_id, delivered_to_member.admission_id);
+        let published_key = current.keys.last().expect("published key");
+        let rotation_authority = SharedVaultAuthorityContext {
+            wrap: SharedVaultWrapContext { operation: SharedVaultWrapOperation::PublishEpoch, epoch: 2, ..context_for_admission },
+            ..member_authority
+        };
+        let (opened, rotation_pin) = published_key.authority_receipt.open(&rotation_authority, &published_key.wrapped_vault_key,
+            &trusted_audit, None, &second_recipient).expect("recipient opens next epoch");
+        assert!(opened.as_bytes() == next_key.as_bytes());
+        let (sequence, publication_event): (i64, Vec<u8>) = sqlx::query_as(
+            "SELECT sequence,event_bytes FROM audit_events WHERE organization_id=$1 ORDER BY sequence DESC LIMIT 1")
+            .bind(organization.id.as_bytes().as_slice()).fetch_one(store.pool()).await.expect("epoch audit");
+        let publication_event: serde_json::Value = serde_json::from_slice(&publication_event).expect("epoch audit payload");
+        assert_eq!(rotation_pin.sequence, u64::try_from(sequence).expect("epoch audit sequence"));
+        assert_eq!(rotation_pin.sequence, pin.sequence + 1);
+        assert_eq!(publication_event["action"], "organization.shared_vault_epoch_published");
+        assert_eq!(publication_event["device_id"], device.to_string());
+        assert_eq!(publication_event["membership_id"], organization.membership.id.to_string());
+        assert_eq!(publication_event["vault_id"], vault.to_string());
+        assert_eq!(publication_event["epoch"], 2);
+        assert_eq!(publication_event["recipient_count"], 2);
+
+        let member = store.read_team_member(&principal, expires, organization.id, member_id).await.expect("current member version");
+        store.change_team_member(&principal, expires, organization.id, member_id, &member.etag, true, false, None)
+            .await.expect("native member withdrawal");
+        let revoked = device_request(address, &foreign, "GET", &keys_path, &[]).await;
+        problem(&revoked, 404, "sync.object_not_found");
+        let remaining = device_request(address, &token, "GET", &roster_path, &[]).await;
+        let remaining = SyncVaultRecipientsResponse::from_cbor(&remaining.body).expect("remaining roster");
+        assert!(remaining.rotation_pending);
+        assert_eq!(remaining.recipients.len(), 1);
+        let final_key = VaultKey::from_slice(&[10; 32]).expect("replacement fixture key");
+        let remaining_epoch = epoch_request(3, &[context], &final_key);
+        let publish = device_request(address, &token, "POST", &epochs_path, &remaining_epoch.to_cbor().expect("remaining epoch")).await;
+        assert_eq!(publish.status, 200);
+        let fresh_roster = device_request(address, &token, "GET", &roster_path, &[]).await;
+        let fresh_roster = SyncVaultRecipientsResponse::from_cbor(&fresh_roster.body).expect("rotated roster");
+        assert_eq!(fresh_roster.served_epochs, [1, 2, 3]);
+        assert!(!fresh_roster.rotation_pending);
+        let revoked = device_request(address, &foreign, "GET", &keys_path, &[]).await;
+        problem(&revoked, 404, "sync.object_not_found");
         let with_body = device_request(address, &token, "GET", &keys_path, b"not empty").await;
         problem(&with_body, 400, "sync.invalid_request");
         let delivery = device_request(address, &read_only, "GET", &keys_path, &[]).await;
@@ -376,6 +524,14 @@ macro_rules! candidate {
             )
             .expect("authorized key opens");
         assert!(opened.as_bytes() == key.as_bytes());
+        let final_delivery = delivered.keys.last().expect("post-withdrawal key");
+        let final_authority = SharedVaultAuthorityContext {
+            wrap: SharedVaultWrapContext { operation: SharedVaultWrapOperation::PublishEpoch, epoch: 3, ..context },
+            ..authority
+        };
+        let (opened, _) = final_delivery.authority_receipt.open(&final_authority, &final_delivery.wrapped_vault_key,
+            &trusted_audit, None, &recipient).expect("survivor opens replacement epoch");
+        assert!(opened.as_bytes() == final_key.as_bytes());
         let personal_key = device_request(
             address,
             &token,
@@ -409,7 +565,13 @@ macro_rules! candidate {
 async fn sqlite_shared_vault_candidate_uses_device_proof_and_delivers_initial_key() {
     let directory = directory();
     let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("SQLite");
-    candidate!(&store, &directory, seed_sqlite, Sqlite);
+    candidate!(
+        &store,
+        &directory,
+        seed_sqlite,
+        Sqlite,
+        create_sqlite_password_account_in_transaction
+    );
     store.pool().close().await;
     crate::test_support::remove_test_directory(directory).await;
 }
@@ -426,7 +588,13 @@ async fn postgres_shared_vault_candidate_uses_device_proof_and_delivers_initial_
     let mut url = url::Url::parse(&database).expect("database URL");
     url.query_pairs_mut().append_pair("options", &format!("-csearch_path={schema}"));
     let store = PostgresStore::connect(url.as_str()).await.expect("PostgreSQL");
-    candidate!(&store, &directory, seed_postgres, Postgres);
+    candidate!(
+        &store,
+        &directory,
+        seed_postgres,
+        Postgres,
+        create_postgres_password_account_in_transaction
+    );
     store.pool().close().await;
     admin.close().await;
     crate::test_support::remove_test_directory(directory).await;

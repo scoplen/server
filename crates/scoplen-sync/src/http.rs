@@ -685,6 +685,18 @@ impl SyncBackend {
         >
     );
     backend_async!(
+        publish_organization_shared_vault_epoch(
+            device: &CurrentPrincipal,
+            expires_at: u64,
+            vault: Uuid,
+            request: &api::SyncPublishVaultEpochRequest,
+            signer: &LocalAuditSigner,
+        ) -> Result<
+            api::SyncPublishVaultEpochResponse,
+            scoplen_store::organizations::shared_vault::SharedVaultEpochError,
+        >
+    );
+    backend_async!(
         get_personal_sync_vault_key(
             account_id: key_storage::AccountId,
         )
@@ -833,6 +845,7 @@ fn sync_router<A: SyncAuthenticator>(state: SyncHttpState<A>) -> Router {
         router = router
             .route("/sync/v1/vaults", post(shared_vault::create::<A>))
             .route("/sync/v1/vaults/{vault}/members", post(shared_vault::admit::<A>))
+            .route("/sync/v1/vaults/{vault}/epochs", post(shared_vault::publish_epoch::<A>))
             .route("/sync/v1/vaults/{vault}/recipients", get(shared_vault::recipient_roster::<A>))
             .route(
                 "/sync/v1/vaults/{vault}/recipients/{membership}",

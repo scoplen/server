@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Transaction-current creation and key delivery for Organization-owned Shared vaults.
+//! Transaction-current authority and key lifecycle for Organization-owned Shared vaults.
 
 use scoplen_api::sync::{
     MAX_SYNC_VAULT_KEY_EPOCHS, MAX_SYNC_VAULT_RECIPIENTS, SessionVault, SyncAddVaultMemberRequest,
     SyncAddVaultMemberResponse, SyncCreateVaultRequest, SyncCreateVaultResponse,
-    SyncSharedVaultKey, SyncSharedVaultKeyDelivery, SyncSharedVaultKeyPublication,
-    SyncVaultRecipient, SyncVaultRecipientsResponse, VaultKind,
+    SyncPublishVaultEpochRequest, SyncPublishVaultEpochResponse, SyncSharedVaultKey,
+    SyncSharedVaultKeyDelivery, SyncSharedVaultKeyPublication, SyncVaultRecipient,
+    SyncVaultRecipientsResponse, VaultKind,
 };
 use scoplen_crypto::{
     SharedVaultAuthorityContext, SharedVaultAuthorityReceipt, SharedVaultKeyWrap,
@@ -50,6 +51,28 @@ impl From<sqlx::Error> for SharedVaultAdmissionError {
     fn from(error: sqlx::Error) -> Self {
         Error::from(error).into()
     }
+}
+
+/// Public failure classes for publishing a complete Shared vault epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SharedVaultEpochError {
+    #[error(transparent)]
+    Organization(#[from] Error),
+    #[error("the requested epoch does not follow the current epoch {0}")]
+    EpochConflict(u64),
+    #[error("the shared vault key response limit would be exceeded")]
+    KeyResponseLimit,
+}
+
+impl From<sqlx::Error> for SharedVaultEpochError {
+    fn from(error: sqlx::Error) -> Self {
+        Error::from(error).into()
+    }
+}
+
+struct AdmittedRecipient {
+    publication: SyncVaultRecipient,
+    admission_id: Uuid,
 }
 
 fn sqlite_shared_quota(
@@ -295,25 +318,37 @@ macro_rules! shared_vaults {
                 let (organization, _, key_epoch, rotation_pending) =
                     Self::authorize_shared_vault_admin(&mut tx, &expected.account_id, vault).await?;
                 let served_epochs = Self::shared_vault_served_epochs(&mut tx, vault, &expected.account_id).await?;
+                let recipients = Self::shared_vault_current_recipients(&mut tx, organization, vault).await?
+                    .into_iter().map(|recipient| recipient.publication).collect();
+                let roster = SyncVaultRecipientsResponse { key_epoch, rotation_pending, served_epochs, recipients };
+                roster.to_cbor().map_err(|_| Error::StorageUnavailable)?;
+                $actor(&mut tx, expected, expires_at).await?;
+                tx.commit().await?;
+                Ok(roster)
+            }
+
+            async fn shared_vault_current_recipients(
+                tx: &mut Transaction<'_, $db>, organization: Uuid, vault: Uuid,
+            ) -> Result<Vec<AdmittedRecipient>, Error> {
                 let rows = sqlx::query::<$db>(
-                    "SELECT m.id,m.account_id,b.revision,i.account_signing_public_key,i.account_kem_public_key
+                    "SELECT m.id,m.account_id,b.revision,i.account_signing_public_key,i.account_kem_public_key,a.admission_id
                      FROM organization_shared_vault_admissions a
                      JOIN organization_shared_vault_recipients r ON r.vault_id=a.vault_id AND r.account_id=a.account_id
                      JOIN organization_memberships m ON m.id=a.membership_id AND m.id=r.membership_id AND m.account_id=a.account_id
+                     JOIN sync_vault_members member ON member.vault_id=a.vault_id AND member.account_id=a.account_id
                      LEFT JOIN sync_account_key_bundles b ON b.account_id=m.account_id
                      LEFT JOIN identity_accounts i ON i.account_id=m.account_id
                      WHERE a.vault_id=$1 AND m.organization_id=$2 AND m.status='active'
                      ORDER BY m.account_id LIMIT $3",
                 ).bind(vault.as_bytes().as_slice()).bind(organization.as_bytes().as_slice())
                  .bind(i64::try_from(MAX_SYNC_VAULT_RECIPIENTS + 1).map_err(|_| Error::StorageUnavailable)?)
-                 .fetch_all(&mut *tx).await?;
-                let recipients = rows.iter().map(Self::shared_vault_recipient_from_row)
-                    .collect::<Result<_,_>>()?;
-                let roster = SyncVaultRecipientsResponse { key_epoch, rotation_pending, served_epochs, recipients };
-                roster.to_cbor().map_err(|_| Error::StorageUnavailable)?;
-                $actor(&mut tx, expected, expires_at).await?;
-                tx.commit().await?;
-                Ok(roster)
+                 .fetch_all(&mut **tx).await?;
+                rows.iter().map(|row| {
+                    let publication = Self::shared_vault_recipient_from_row(row)?;
+                    let admission_id = Uuid::from_slice(&row.try_get::<Vec<u8>,_>("admission_id")?)
+                        .map_err(|_| Error::StorageUnavailable)?;
+                    Ok(AdmittedRecipient { publication, admission_id })
+                }).collect()
             }
 
             async fn shared_vault_served_epochs(
@@ -516,6 +551,93 @@ macro_rules! shared_vaults {
                 Ok(())
             }
 
+            /// Publish an authenticated next-epoch wrap for every current vault recipient.
+            ///
+            /// # Errors
+            /// Rejects stale epochs, changed recipient authority and incomplete key history.
+            pub async fn publish_organization_shared_vault_epoch(
+                &self, expected: &CurrentPrincipal, expires_at: u64, vault: Uuid,
+                request: &SyncPublishVaultEpochRequest, signer: &LocalAuditSigner,
+            ) -> Result<SyncPublishVaultEpochResponse, SharedVaultEpochError> {
+                request.validate().map_err(|_| Error::InvalidRequest)?;
+                let next = u32::try_from(request.epoch).map_err(|_| Error::InvalidRequest)?;
+                let mut tx = self.pool.begin_with($begin).await?;
+                let mut key_locks = request.wrapped_keys.iter().map(|entry| entry.account_id.into_bytes()).collect::<Vec<_>>();
+                key_locks.push(expected.account_id);
+                key_locks.sort_unstable();
+                key_locks.dedup();
+                for id in &key_locks {
+                    $lock(&mut tx, id, false).await?;
+                }
+                $actor(&mut tx, expected, expires_at).await?;
+                let (organization, author_member, current, _) =
+                    Self::authorize_shared_vault_admin(&mut tx, &expected.account_id, vault).await?;
+                if current.checked_add(1) != Some(request.epoch) {
+                    return Err(SharedVaultEpochError::EpochConflict(current));
+                }
+                let roster = Self::shared_vault_current_recipients(&mut tx, organization, vault).await?;
+                let member_count = sqlx::query_scalar::<$db, i64>("SELECT COUNT(*) FROM sync_vault_members WHERE vault_id=$1")
+                    .bind(vault.as_bytes().as_slice()).fetch_one(&mut *tx).await?;
+                if usize::try_from(member_count).map_err(|_| Error::StorageUnavailable)? != roster.len() || roster.len() > MAX_SYNC_VAULT_RECIPIENTS {
+                    return Err(Error::StorageUnavailable.into());
+                }
+                if !roster.iter().map(|entry| {
+                    let party = &entry.publication;
+                    (party.account_id, party.membership_id, party.recipient_key_revision)
+                }).eq(request.wrapped_keys.iter().map(|entry| (entry.account_id, entry.membership_id, entry.recipient_key_revision))) {
+                    return Err(Error::Conflict.into());
+                }
+                let author = roster.iter().find(|entry| entry.publication.membership_id == author_member)
+                    .ok_or(Error::StorageUnavailable)?;
+                let served = Self::shared_vault_served_epochs(&mut tx, vault, &expected.account_id).await?;
+                if served.last().copied() != Some(current) { return Err(Error::StorageUnavailable.into()); }
+                if served.len() >= MAX_SYNC_VAULT_KEY_EPOCHS { return Err(SharedVaultEpochError::KeyResponseLimit); }
+                let now = now_ms()?;
+                let event = actor_audit(expected, serde_json::json!({
+                    "action": "organization.shared_vault_epoch_published", "organization_id": organization,
+                    "account_id": author.publication.account_id, "membership_id": author_member,
+                    "vault_id": vault, "epoch": next, "recipient_count": roster.len(), "at_ms": now,
+                }))?;
+                let audit = $audit(&mut tx, organization.into_bytes(), &event, now).await.map_err(|_| Error::StorageUnavailable)?;
+                for (entry, wrapped) in roster.iter().zip(&request.wrapped_keys) {
+                    let party = &entry.publication;
+                    let mut delivery = Self::load_shared_vault_key_history(&mut tx, SyncSharedVaultKeyDelivery {
+                        organization, vault_id: vault, account_id: party.account_id, membership_id: party.membership_id,
+                        admission_id: entry.admission_id, keys: Vec::new(),
+                    }).await.map_err(|_| Error::StorageUnavailable)?;
+                    if !delivery.keys.iter().map(|key| u64::from(key.epoch)).eq(served.iter().copied()) {
+                        return Err(Error::StorageUnavailable.into());
+                    }
+                    let wrap_context = SharedVaultWrapContext {
+                        operation: SharedVaultWrapOperation::PublishEpoch, organization, vault, epoch: next,
+                        author: wrap_party(&author.publication), recipient: wrap_party(party), recipient_kem_key: party.kem_public_key,
+                    };
+                    let wrap = SharedVaultKeyWrap::decode(&wrapped.wrapped_vault_key).map_err(|_| Error::InvalidRequest)?;
+                    wrap.verify(&wrap_context).map_err(|_| Error::InvalidRequest)?;
+                    let authority = SharedVaultAuthorityContext {
+                        wrap: wrap_context, recipient_admission: entry.admission_id, author_kem_key: author.publication.kem_public_key,
+                    };
+                    let receipt = signer.issue_shared_vault_authority(&authority, &wrap, audit.sequence).map_err(|_| Error::StorageUnavailable)?;
+                    delivery.keys.push(SyncSharedVaultKey {
+                        epoch: next, operation: wrap_context.operation, author: key_publication(&author.publication),
+                        recipient: key_publication(party), wrapped_vault_key: wrap, authority_receipt: receipt,
+                    });
+                    delivery.to_cbor().map_err(|_| Error::StorageUnavailable)?;
+                    let key = delivery.keys.last().ok_or(Error::StorageUnavailable)?;
+                    Self::persist_shared_vault_key(&mut tx, &delivery, key).await?;
+                    sqlx::query::<$db>("UPDATE sync_vault_members SET key_epoch=$1,wrapped_vault_key=$2 WHERE vault_id=$3 AND account_id=$4")
+                        .bind(i64::from(next)).bind(key.wrapped_vault_key.encode().as_slice()).bind(vault.as_bytes().as_slice())
+                        .bind(party.account_id.as_bytes().as_slice()).execute(&mut *tx).await?;
+                }
+                sqlx::query::<$db>("UPDATE sync_vaults SET rotation_pending=FALSE WHERE vault_id=$1")
+                    .bind(vault.as_bytes().as_slice()).execute(&mut *tx).await?;
+                let response = SyncPublishVaultEpochResponse { epoch: request.epoch };
+                response.to_cbor().map_err(|_| Error::StorageUnavailable)?;
+                $actor(&mut tx, expected, expires_at).await?;
+                tx.commit().await.map_err(|_| Error::CommitOutcomeUnknown)?;
+                Ok(response)
+            }
+
             async fn persist_shared_vault_admission(
                 tx: &mut Transaction<'_, $db>, delivery: &SyncSharedVaultKeyDelivery,
             ) -> Result<(), Error> {
@@ -534,21 +656,31 @@ macro_rules! shared_vaults {
                 sqlx::query::<$db>("INSERT INTO organization_shared_vault_admissions(vault_id,account_id,membership_id,admission_id)
                     VALUES ($1,$2,$3,$4)").bind(vault).bind(account).bind(membership).bind(admission).execute(&mut **tx).await?;
                 for key in &delivery.keys {
-                    sqlx::query::<$db>("INSERT INTO sync_vault_member_keys(vault_id,account_id,epoch,wrapped_vault_key)
-                        VALUES ($1,$2,$3,$4)")
-                        .bind(vault).bind(account).bind(i64::from(key.epoch)).bind(key.wrapped_vault_key.encode().as_slice()).execute(&mut **tx).await?;
-                    sqlx::query::<$db>("INSERT INTO organization_shared_vault_key_evidence(
+                    Self::persist_shared_vault_key(tx, delivery, key).await?;
+                }
+                Ok(())
+            }
+
+            async fn persist_shared_vault_key(
+                tx: &mut Transaction<'_, $db>, delivery: &SyncSharedVaultKeyDelivery, key: &SyncSharedVaultKey,
+            ) -> Result<(), Error> {
+                let vault = delivery.vault_id.as_bytes().as_slice();
+                let account = delivery.account_id.as_bytes().as_slice();
+                sqlx::query::<$db>("INSERT INTO sync_vault_member_keys(vault_id,account_id,epoch,wrapped_vault_key)
+                    VALUES ($1,$2,$3,$4)")
+                    .bind(vault).bind(account).bind(i64::from(key.epoch)).bind(key.wrapped_vault_key.encode().as_slice()).execute(&mut **tx).await?;
+                sqlx::query::<$db>("INSERT INTO organization_shared_vault_key_evidence(
                          vault_id,account_id,epoch,admission_id,operation,author_account_id,author_membership_id,
                          author_key_revision,author_signing_key,author_kem_key,recipient_key_revision,
                          recipient_signing_key,recipient_kem_key,authority_receipt
-                     ) VALUES ($1,$2,$3,$4,2,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
-                        .bind(vault).bind(account).bind(i64::from(key.epoch)).bind(admission)
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
+                        .bind(vault).bind(account).bind(i64::from(key.epoch)).bind(delivery.admission_id.as_bytes().as_slice())
+                        .bind(i64::from(key.operation as u8))
                         .bind(key.author.account_id.as_bytes().as_slice()).bind(key.author.membership_id.as_bytes().as_slice())
                         .bind(key.author.revision.to_be_bytes().as_slice()).bind(key.author.signing_public_key.as_slice())
                         .bind(key.author.kem_public_key.as_slice()).bind(key.recipient.revision.to_be_bytes().as_slice())
                         .bind(key.recipient.signing_public_key.as_slice()).bind(key.recipient.kem_public_key.as_slice())
                         .bind(key.authority_receipt.encode().as_slice()).execute(&mut **tx).await?;
-                }
                 Ok(())
             }
 
@@ -582,6 +714,19 @@ macro_rules! shared_vaults {
                 };
                 let admission_id = id(&admission, "admission_id")?;
                 let membership_id = id(&admission, "membership_id")?;
+                let delivery = Self::load_shared_vault_key_history(&mut tx, SyncSharedVaultKeyDelivery {
+                    organization, vault_id: vault, account_id: Uuid::from_bytes(account_id), membership_id,
+                    admission_id, keys: Vec::new(),
+                }).await?;
+                delivery.to_cbor().map_err(|_| Error::StorageUnavailable)?;
+                $actor(&mut tx, expected, expires_at).await?;
+                tx.commit().await?;
+                Ok(delivery)
+            }
+
+            async fn load_shared_vault_key_history(
+                tx: &mut Transaction<'_, $db>, mut delivery: SyncSharedVaultKeyDelivery,
+            ) -> Result<SyncSharedVaultKeyDelivery, Error> {
                 let rows = sqlx::query::<$db>(
                     "SELECT k.epoch,k.wrapped_vault_key,e.operation,e.author_account_id,e.author_membership_id,
                             e.author_key_revision,e.author_signing_key,e.author_kem_key,e.recipient_key_revision,
@@ -591,14 +736,14 @@ macro_rules! shared_vaults {
                      WHERE k.vault_id=$1 AND k.account_id=$2 AND NOT EXISTS (
                         SELECT 1 FROM sync_vault_retired_epochs r WHERE r.vault_id=k.vault_id AND r.epoch=k.epoch
                      ) ORDER BY k.epoch LIMIT $4",
-                ).bind(vault_bytes).bind(account_id.as_slice()).bind(admission_id.as_bytes().as_slice())
+                ).bind(delivery.vault_id.as_bytes().as_slice()).bind(delivery.account_id.as_bytes().as_slice()).bind(delivery.admission_id.as_bytes().as_slice())
                  .bind(i64::try_from(scoplen_api::sync::MAX_SYNC_VAULT_KEY_EPOCHS + 1)
-                       .map_err(|_| Error::StorageUnavailable)?).fetch_all(&mut *tx).await?;
+                       .map_err(|_| Error::StorageUnavailable)?).fetch_all(&mut **tx).await?;
                 if rows.is_empty() { return Err(Error::NotFound); }
-                let mut delivery = SyncSharedVaultKeyDelivery {
-                    organization, vault_id: vault, account_id: Uuid::from_bytes(account_id), membership_id,
-                    admission_id, keys: Vec::with_capacity(rows.len()),
+                let id = |row: &<$db as sqlx::Database>::Row, column| {
+                    Uuid::from_slice(&row.try_get::<Vec<u8>,_>(column)?).map_err(|_| Error::StorageUnavailable)
                 };
+                delivery.keys.reserve(rows.len());
                 for row in rows {
                     let revision = |column| {
                         row.try_get::<Vec<u8>,_>(column)?.try_into()
@@ -621,7 +766,7 @@ macro_rules! shared_vaults {
                             kem_public_key: public_key("author_kem_key")?,
                         },
                         recipient: SyncSharedVaultKeyPublication {
-                            account_id: delivery.account_id, membership_id,
+                            account_id: delivery.account_id, membership_id: delivery.membership_id,
                             revision: revision("recipient_key_revision")?, signing_public_key: public_key("recipient_signing_key")?,
                             kem_public_key: public_key("recipient_kem_key")?,
                         },
@@ -631,9 +776,6 @@ macro_rules! shared_vaults {
                             .map_err(|_| Error::StorageUnavailable)?,
                     });
                 }
-                delivery.to_cbor().map_err(|_| Error::StorageUnavailable)?;
-                $actor(&mut tx, expected, expires_at).await?;
-                tx.commit().await?;
                 Ok(delivery)
             }
         }

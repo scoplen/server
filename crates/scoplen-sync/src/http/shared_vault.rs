@@ -12,14 +12,15 @@ use axum::{
     response::Response,
 };
 use scoplen_api::sync::{
-    MAX_SYNC_VAULT_CREATE_BODY_BYTES, MAX_SYNC_VAULT_MEMBER_BODY_BYTES, SyncAddVaultMemberRequest,
-    SyncCreateVaultRequest,
+    MAX_SYNC_VAULT_CREATE_BODY_BYTES, MAX_SYNC_VAULT_EPOCH_BODY_BYTES,
+    MAX_SYNC_VAULT_MEMBER_BODY_BYTES, SyncAddVaultMemberRequest, SyncCreateVaultRequest,
+    SyncPublishVaultEpochRequest,
 };
 use scoplen_store::{
     device_authentication::CurrentPrincipal,
     organizations::{
         OrganizationStoreError as StoreError,
-        shared_vault::{SharedVaultAdmissionError, SharedVaultCreateError},
+        shared_vault::{SharedVaultAdmissionError, SharedVaultCreateError, SharedVaultEpochError},
     },
 };
 use uuid::Uuid;
@@ -156,6 +157,66 @@ pub(super) async fn admit<A: SyncAuthenticator>(
             ),
             SharedVaultAdmissionError::QuotaExceeded(limit) => {
                 SyncHttpError::from_store(storage::SyncStoreError::QuotaExceeded(limit), &instance)
+            }
+        })?;
+    Ok(cbor_response(response.to_cbor().map_err(|_| {
+        SyncHttpError::from_store(storage::SyncStoreError::CommitOutcomeUnknown, &instance)
+    })?))
+}
+
+pub(super) async fn publish_epoch<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    Path(vault): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let vault = Uuid::from_bytes(parse_uuid(&vault, "vault", &instance)?);
+    let signer = state
+        .shared_vault_signer
+        .as_deref()
+        .ok_or_else(|| problem(StoreError::NotFound, &instance))?;
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    no_query(&uri, &instance)?;
+    require_single_cbor_type(&headers, &instance)?;
+    let bytes = to_bytes(body, MAX_SYNC_VAULT_EPOCH_BODY_BYTES).await.map_err(|_| {
+        SyncHttpError::too_large(&instance, "Shared vault epoch body exceeds its limit.")
+    })?;
+    let request = SyncPublishVaultEpochRequest::from_cbor(&bytes).map_err(|_| {
+        SyncHttpError::invalid(
+            &instance,
+            "Shared vault epoch publication requires a canonical request.",
+        )
+    })?;
+    let response = state
+        .store
+        .publish_organization_shared_vault_epoch(&device, expires_at, vault, &request, signer)
+        .await
+        .map_err(|error| match error {
+            SharedVaultEpochError::Organization(StoreError::StorageUnavailable) => {
+                SyncHttpError::known(
+                    &instance,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sync.storage_unavailable",
+                    "Storage unavailable",
+                    "Retry publication with the current vault epoch and roster.",
+                    false,
+                    true,
+                )
+            }
+            SharedVaultEpochError::Organization(error) => problem(error, &instance),
+            SharedVaultEpochError::EpochConflict(current_epoch) => SyncHttpError::from_store(
+                storage::SyncStoreError::EpochConflict { current_epoch },
+                &instance,
+            ),
+            SharedVaultEpochError::KeyResponseLimit => {
+                SyncHttpError::from_store(storage::SyncStoreError::VaultKeyResponseLimit, &instance)
             }
         })?;
     Ok(cbor_response(response.to_cbor().map_err(|_| {
