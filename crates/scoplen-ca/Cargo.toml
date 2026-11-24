@@ -8,9 +8,9 @@ description = "Scoplen certificate authority service."
 
 [dependencies]
 getrandom.workspace = true
-scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "c1c935d78318ce2ce62c05b6a0a448e98d852cae" }
-scoplen-crypto = { git = "https://github.com/scoplen/proto.git", rev = "c1c935d78318ce2ce62c05b6a0a448e98d852cae" }
-scoplen-model = { git = "https://github.com/scoplen/proto.git", rev = "c1c935d78318ce2ce62c05b6a0a448e98d852cae" }
+scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "e45c48b022ea8f149b06275edef306bcaa35cfbf" }
+scoplen-crypto = { git = "https://github.com/scoplen/proto.git", rev = "e45c48b022ea8f149b06275edef306bcaa35cfbf" }
+scoplen-model = { git = "https://github.com/scoplen/proto.git", rev = "e45c48b022ea8f149b06275edef306bcaa35cfbf" }
 ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["ed25519", "p256", "p384", "p521", "rsa", "std"] }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v7"] }
