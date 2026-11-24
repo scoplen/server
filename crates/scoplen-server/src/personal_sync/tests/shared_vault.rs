@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use axum::{Extension, extract::ConnectInfo};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use scoplen_api::{
     account_admission::AccountRegistrationPayload,
-    organization::OrganizationCreateRequest,
+    organization::{OrganizationCreateRequest, OrganizationResource},
     sync::{
         SyncAckRequest, SyncAddVaultMemberRequest, SyncAddVaultMemberResponse, SyncChangesResponse,
         SyncCreateVaultRequest, SyncCreateVaultResponse, SyncPublishVaultEpochRequest,
@@ -12,8 +14,9 @@ use scoplen_api::{
         VaultKind,
     },
     team::{
-        TeamInvitationAcceptRequest, TeamInvitationCreateRequest, TeamMemberStatus,
-        TeamMemberUpdateRequest, TeamRole,
+        TeamAcceptanceReceipt, TeamInvitationAcceptRequest, TeamInvitationCreateRequest,
+        TeamInvitationResource, TeamMemberResource, TeamMemberStatus, TeamMemberUpdateRequest,
+        TeamRole,
     },
 };
 use scoplen_crypto::{
@@ -27,6 +30,96 @@ use scoplen_store::organizations::OrganizationStoreError;
 use scoplen_sync::http::shared_vault_candidate_router;
 
 const CREATE: &str = "/sync/v1/vaults";
+
+struct NativeTeamHttps {
+    address: SocketAddr,
+    client: reqwest::Client,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for NativeTeamHttps {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl NativeTeamHttps {
+    async fn start(app: axum::Router) -> Self {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["example.com".into()]).expect("team test CA");
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS protocols")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .expect("team listener certificate");
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("team HTTPS listener");
+        let address = listener.local_addr().expect("team HTTPS address");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(15))
+            .add_root_certificate(
+                reqwest::Certificate::from_der(cert.der().as_ref()).expect("trust team test CA"),
+            )
+            .resolve("example.com", address)
+            .build()
+            .expect("team HTTPS client");
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (tcp, peer) = accepted.expect("accept team HTTPS");
+                        let app = app.clone().layer(Extension(ConnectInfo(peer)));
+                        let acceptor = acceptor.clone();
+                        connections.spawn(async move {
+                            let tls = acceptor.accept(tcp).await.expect("verified TLS handshake");
+                            let _ = crate::runtime::serve_tls_io(tls, app, false).await;
+                        });
+                    }
+                    Some(result) = connections.join_next() => result.expect("team HTTPS request"),
+                }
+            }
+        });
+        Self { address, client, task }
+    }
+
+    async fn request(
+        &self,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        expected: u16,
+    ) -> Vec<u8> {
+        let proof = proof(method, path, token);
+        let mut request = self
+            .client
+            .request(
+                method.parse().expect("request method"),
+                format!("{ORIGIN}:{}{path}", self.address.port()),
+            )
+            .header("Authorization", format!("DPoP {token}"))
+            .header("DPoP", proof)
+            .header("Origin", ORIGIN);
+        if !body.is_empty() {
+            request = request.header("Content-Type", "application/json").body(body.to_vec());
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.send().await.expect("team HTTPS response");
+        assert_eq!(response.status().as_u16(), expected, "{method} {path}");
+        response.bytes().await.expect("team response body").to_vec()
+    }
+}
 
 fn shared_credential(device: Uuid) -> Object {
     let mut object = Object::new(Uuid::now_v7(), ObjectType::CREDENTIAL, 1).expect("credential");
@@ -204,6 +297,37 @@ macro_rules! candidate {
         let (account, device, personal) = (creator.account_id, creator.device_id, creator.personal_vault_id);
         let (foreign_account, foreign_device) = (named.account_id, named.device_id);
         let kem_key = creator.account_kem_public_key;
+        let kms = kms(directory);
+        let read_only = read_only_token(
+            &store.ensure_device_token_keyring(&*kms).await.expect("keyring"),
+            account,
+            device,
+        );
+        let audit = signer(directory);
+        let trusted_audit = audit.verification_key();
+        let backend = AuthBackend::$backend(Arc::new((*store).clone()));
+        let teams = NativeTeamHttps::start(crate::organizations::router(
+            ORIGIN.into(),
+            backend.clone(),
+            kms.clone(),
+            crate::OrganizationSettings { allow_creation: true },
+            crate::EnterpriseIdentitySettings::default(),
+            scoplen_sync::notify::NotificationHub::default(),
+            scoplen_sync::http::ReadBodyLimits::default(),
+            trusted_audit,
+        )).await;
+        let native = PersonalSyncAuthenticator::new(backend.clone(), kms.clone(), ORIGIN.into());
+        let app = shared_vault_candidate_router(Arc::new((*store).clone()), native, audit)
+            .merge(crate::device_auth::router(ORIGIN.into(), backend, kms));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("candidate listener");
+        let address = listener.local_addr().expect("candidate address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .expect("serve candidate");
+        });
+        let token = issue_token(address, device).await;
+        let foreign = issue_token(address, foreign_device).await;
         let principal = store
             .current_device_principal(device.into_bytes())
             .await
@@ -211,16 +335,15 @@ macro_rules! candidate {
             .expect("active Device");
         let expires =
             u64::try_from(OffsetDateTime::now_utc().unix_timestamp()).expect("clock") + 600;
-        let organization = store
-            .create_organization(
-                &principal,
-                expires,
-                true,
-                Uuid::now_v7(),
-                &OrganizationCreateRequest::new("Native credential team").expect("team request"),
-            )
-            .await
-            .expect("native team");
+        let team_body = OrganizationCreateRequest::new("Native credential team")
+            .and_then(|request| request.to_json()).expect("team request");
+        let organization = teams.request(
+            &token, "POST", "/api/v1/orgs", &team_body,
+            &[("Idempotency-Key", &Uuid::now_v7().to_string())], 201,
+        ).await;
+        let organization = OrganizationResource::from_json(&organization).expect("created team");
+        assert_eq!(organization.membership.account_id, account);
+        let team_path = format!("/api/v1/orgs/{}", organization.id);
         let vault = Uuid::now_v7();
         let author = SharedVaultWrapParty {
             account,
@@ -246,28 +369,6 @@ macro_rules! candidate {
             wrapped_vault_key: wrap.encode().to_vec(),
         };
         let wire = request.to_cbor().expect("canonical request");
-        let kms = kms(directory);
-        let read_only = read_only_token(
-            &store.ensure_device_token_keyring(&*kms).await.expect("keyring"),
-            account,
-            device,
-        );
-        let audit = signer(directory);
-        let trusted_audit = audit.verification_key();
-        let backend = AuthBackend::$backend(Arc::new((*store).clone()));
-        let native = PersonalSyncAuthenticator::new(backend.clone(), kms.clone(), ORIGIN.into());
-        let app = shared_vault_candidate_router(Arc::new((*store).clone()), native, audit)
-            .merge(crate::device_auth::router(ORIGIN.into(), backend, kms));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("candidate listener");
-        let address = listener.local_addr().expect("candidate address");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                .await
-                .expect("serve candidate");
-        });
-
-        let token = issue_token(address, device).await;
-        let foreign = issue_token(address, foreign_device).await;
         let denied = device_request(address, &read_only, "POST", CREATE, &wire).await;
         problem(&denied, 403, "policy.denied");
         let denied = device_request(address, &foreign, "POST", CREATE, &wire).await;
@@ -320,14 +421,30 @@ macro_rules! candidate {
             password_verifier: password.verifier(ORIGIN, &organization.id, &invitation_id)
                 .expect("invitation verifier"),
         };
-        store.create_team_invitation(&principal, expires, organization.id, Uuid::now_v7(), &invitation)
-            .await.expect("native team invitation");
+        let invitations = format!("{team_path}/invitations");
+        let invitation_reply = teams.request(
+            &token, "POST", &invitations, invitation.to_json().expect("invitation request").as_bytes(),
+            &[("Idempotency-Key", &Uuid::now_v7().to_string())], 201,
+        ).await;
+        let invitation = TeamInvitationResource::from_json(&invitation_reply).expect("native invitation");
+        assert_eq!(invitation.id, invitation_id);
+        assert_eq!(invitation.recipient_account_id, foreign_account);
+        let accept = format!("{invitations}/{invitation_id}/accept");
+        let acceptance = TeamInvitationAcceptRequest { password }.to_json().expect("accept request");
+        teams.request(
+            &token, "POST", &accept, acceptance.as_bytes(),
+            &[("Idempotency-Key", &Uuid::now_v7().to_string())], 404,
+        ).await;
+        let receipt = teams.request(
+            &foreign, "POST", &accept, acceptance.as_bytes(),
+            &[("Idempotency-Key", &Uuid::now_v7().to_string())], 200,
+        ).await;
+        let receipt = TeamAcceptanceReceipt::from_json(&receipt).expect("native acceptance");
+        assert_eq!(receipt.organization_id, organization.id);
+        assert_eq!(receipt.account_id, foreign_account);
+        let member_id = receipt.membership_id;
         let invitee = store.current_device_principal(foreign_device.into_bytes())
             .await.expect("current recipient Device").expect("active recipient Device");
-        let member_id = store.accept_team_invitation(
-            &invitee, expires, ORIGIN, organization.id, invitation_id, Uuid::now_v7(),
-            &TeamInvitationAcceptRequest { password },
-        ).await.expect("native team admission").membership_id;
         let verified_peer = store.teammate_key_publication(&invitee, expires, organization.id, organization.membership.id)
             .await.expect("an invited member can verify keys before receiving the Shared vault");
         assert_eq!(verified_peer.account_id, account);
@@ -565,15 +682,20 @@ macro_rules! candidate {
         assert_eq!(publication_event["epoch"], 2);
         assert_eq!(publication_event["recipient_count"], 2);
 
-        let member = store.read_team_member(&principal, expires, organization.id, member_id).await.expect("current member version");
+        let member_path = format!("{team_path}/members/{member_id}");
+        let member = teams.request(&token, "GET", &member_path, &[], &[], 200).await;
+        let member = TeamMemberResource::from_json(&member).expect("current member version");
         if $departure == Departure::LastVaultAdmin {
-            store.change_team_member(&principal, expires, organization.id, member_id, &member.etag, true, false,
-                Some(&TeamMemberUpdateRequest { roles: vec![TeamRole::Owner], status: TeamMemberStatus::Active }))
-                .await.expect("appoint a second team Owner without changing the vault role");
-            let current = store.read_team_member(&principal, expires, organization.id, organization.membership.id)
-                .await.expect("current Owner membership");
-            store.change_team_member(&principal, expires, organization.id, organization.membership.id, &current.etag,
-                false, true, None).await.expect("native leave must succeed for the last vault admin");
+            let promotion = TeamMemberUpdateRequest {
+                roles: vec![TeamRole::Owner], status: TeamMemberStatus::Active,
+            }.to_json().expect("native member promotion");
+            teams.request(&token, "PATCH", &member_path, &promotion,
+                &[("If-Match", &member.etag)], 200).await;
+            let owner_path = format!("{team_path}/members/{}", organization.membership.id);
+            let owner = teams.request(&token, "GET", &owner_path, &[], &[], 200).await;
+            let owner = TeamMemberResource::from_json(&owner).expect("current Owner membership");
+            teams.request(&token, "DELETE", &owner_path, &[],
+                &[("If-Match", &owner.etag)], 204).await;
 
             let read = device_request(address, &foreign, "GET", &snapshot_path, &[]).await;
             assert_eq!(read.status, 200);
@@ -610,8 +732,8 @@ macro_rules! candidate {
             let _ = server.await;
             break 'lifecycle;
         }
-        store.change_team_member(&principal, expires, organization.id, member_id, &member.etag, true, false, None)
-            .await.expect("native member withdrawal");
+        teams.request(&token, "DELETE", &member_path, &[],
+            &[("If-Match", &member.etag)], 204).await;
         assert_eq!(store.teammate_key_publication(&invitee, expires, organization.id, organization.membership.id).await,
             Err(OrganizationStoreError::NotFound));
         assert_eq!(store.teammate_key_publication(&principal, expires, organization.id, member_id).await,
