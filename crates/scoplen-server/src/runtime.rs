@@ -846,7 +846,10 @@ macro_rules! impl_worker_store_backend {
             fn cleanup_member_link_attempts(
                 &self,
             ) -> impl Future<Output = Result<u64, OrganizationStoreError>> + Send {
-                <$store>::cleanup_member_link_attempts(self)
+                async move {
+                    let links = <$store>::cleanup_member_link_attempts(self).await?;
+                    Ok(links + <$store>::cleanup_device_proof_expiry(self).await?)
+                }
             }
 
             fn expire_organization_access_requests(
@@ -1074,7 +1077,7 @@ async fn run_worker_role<S: WorkerStoreBackend + 'static>(
             result = store.cleanup_member_link_attempts() => result,
         };
         if let Err(error) = link_cleanup {
-            error!(%error, role = "worker", "organization member link retention pass failed");
+            error!(%error, role = "worker", "organization member link or Device proof retention pass failed");
         }
         let request_expiry = tokio::select! {
             biased;

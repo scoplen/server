@@ -208,6 +208,10 @@ macro_rules! auth_connections {
                 let membership = membership.as_ref().map(|id| id.as_bytes().as_slice());
                 sqlx::query("DELETE FROM organization_auth_link_attempts WHERE organization_id=$1 AND membership_id=COALESCE($2,membership_id)")
                     .bind(organization).bind(membership).execute(&mut **tx).await?;
+                sqlx::query("DELETE FROM organization_auth_device_attempts WHERE organization_id=$1 AND membership_id=COALESCE($2,membership_id)")
+                    .bind(organization).bind(membership).execute(&mut **tx).await?;
+                sqlx::query("DELETE FROM organization_auth_device_proofs WHERE organization_id=$1 AND membership_id=COALESCE($2,membership_id)")
+                    .bind(organization).bind(membership).execute(&mut **tx).await?;
                 if retire_links {
                     sqlx::query(
                         "UPDATE organization_memberships SET auth_link_generation=auth_link_generation+1

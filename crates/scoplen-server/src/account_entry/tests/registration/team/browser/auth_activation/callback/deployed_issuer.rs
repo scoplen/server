@@ -26,7 +26,9 @@ struct IssuerFixture {
     client_secret: String,
     sqlite_login: LoginFixture,
     sqlite_member_login: LoginFixture,
+    #[cfg(feature = "postgres-integration")]
     postgres_login: LoginFixture,
+    #[cfg(feature = "postgres-integration")]
     postgres_member_login: LoginFixture,
 }
 

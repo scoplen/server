@@ -4283,7 +4283,7 @@ version = "0.1.0"
 [[package]]
 name = "scoplen-api"
 version = "0.1.0"
-source = "git+https://github.com/scoplen/proto.git?rev=c1c935d78318ce2ce62c05b6a0a448e98d852cae#c1c935d78318ce2ce62c05b6a0a448e98d852cae"
+source = "git+https://github.com/scoplen/proto.git?rev=eb5857e8e2d3d7cfbdc7bb972890531828bd06e5#eb5857e8e2d3d7cfbdc7bb972890531828bd06e5"
 dependencies = [
  "base64 0.22.1",
  "cedar-policy",
@@ -4334,7 +4334,7 @@ version = "0.1.0"
 [[package]]
 name = "scoplen-crypto"
 version = "0.1.0"
-source = "git+https://github.com/scoplen/proto.git?rev=c1c935d78318ce2ce62c05b6a0a448e98d852cae#c1c935d78318ce2ce62c05b6a0a448e98d852cae"
+source = "git+https://github.com/scoplen/proto.git?rev=eb5857e8e2d3d7cfbdc7bb972890531828bd06e5#eb5857e8e2d3d7cfbdc7bb972890531828bd06e5"
 dependencies = [
  "age",
  "argon2",
@@ -4403,7 +4403,7 @@ dependencies = [
 [[package]]
 name = "scoplen-model"
 version = "0.1.0"
-source = "git+https://github.com/scoplen/proto.git?rev=c1c935d78318ce2ce62c05b6a0a448e98d852cae#c1c935d78318ce2ce62c05b6a0a448e98d852cae"
+source = "git+https://github.com/scoplen/proto.git?rev=eb5857e8e2d3d7cfbdc7bb972890531828bd06e5#eb5857e8e2d3d7cfbdc7bb972890531828bd06e5"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -5143,7 +5143,7 @@ dependencies = [
 [[package]]
 name = "ssh-key"
 version = "0.7.0-rc.11"
-source = "git+https://github.com/scoplen/proto.git?rev=c1c935d78318ce2ce62c05b6a0a448e98d852cae#c1c935d78318ce2ce62c05b6a0a448e98d852cae"
+source = "git+https://github.com/scoplen/proto.git?rev=eb5857e8e2d3d7cfbdc7bb972890531828bd06e5#eb5857e8e2d3d7cfbdc7bb972890531828bd06e5"
 dependencies = [
  "ctutils",
  "ed25519-dalek 3.0.0",

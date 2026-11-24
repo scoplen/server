@@ -147,6 +147,9 @@ fn classification(
             (Scoplen, "generation", Some(Kind::AuthConnectionDraft), ActorKind::Either)
         }
         "organization.auth_link_started"
+        | "organization.auth_device_proof_started"
+        | "organization.auth_device_proof_finished"
+        | "organization.auth_device_proof_abandoned"
         | "organization.auth_link_finished"
         | "organization.auth_link_abandoned"
         | "organization.auth_link_confirmed"

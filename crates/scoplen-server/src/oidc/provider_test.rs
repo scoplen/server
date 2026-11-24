@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -60,6 +60,7 @@ pub(crate) struct Provider {
     server: tokio::task::JoinHandle<()>,
     requests: Arc<[AtomicUsize; 4]>,
     original_ca: Vec<u8>,
+    include_auth_time: Arc<AtomicBool>,
     pub(crate) settings: EnterpriseIdentitySettings,
     pub(crate) issuer: String,
 }
@@ -102,6 +103,8 @@ impl Provider {
         let counts = Arc::clone(&requests);
         let ca_file = directory.join("ca.pem");
         let live_ca = ca_file.clone();
+        let include_auth_time = Arc::new(AtomicBool::new(false));
+        let auth_time = Arc::clone(&include_auth_time);
         let (port, server) = https::start(&directory, false, move |port| {
             let issuer = format!("https://127.0.0.1:{port}/tenant/");
             let key = Arc::new(P256SigningKey::from_bytes(&[33; 32]).unwrap());
@@ -128,13 +131,22 @@ impl Provider {
                         let key = Arc::clone(&key);
                         let live_ca = live_ca.clone();
                         let browser = Arc::clone(&browser);
+                        let auth_time = Arc::clone(&auth_time);
                         let token_gate = token_gate.clone();
                         async move {
                             if let Some(gate) = token_gate {
                                 gate.request_received.notify_one();
                                 gate.release_response.notified().await;
                             }
-                            token_reply(&headers, &body, &key, &issuer, origin, &live_ca, &browser)
+                            token_reply(
+                                (&headers, &body),
+                                &key,
+                                &issuer,
+                                origin,
+                                &live_ca,
+                                &browser,
+                                auth_time.load(Ordering::SeqCst),
+                            )
                         }
                     }),
                 )
@@ -165,7 +177,11 @@ impl Provider {
                 ca_certificate: Some(ca_file),
             }],
         };
-        Self { directory, server, requests, original_ca, settings, issuer }
+        Self { directory, server, requests, original_ca, include_auth_time, settings, issuer }
+    }
+
+    pub(crate) fn include_auth_time(&self) {
+        self.include_auth_time.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn counts(&self) -> [usize; 3] {
@@ -307,13 +323,13 @@ fn has_session_headers(headers: &HeaderMap) -> bool {
 }
 
 fn token_reply(
-    headers: &HeaderMap,
-    body: &Bytes,
+    (headers, body): (&HeaderMap, &Bytes),
     key: &P256SigningKey,
     issuer: &str,
     origin: &str,
     live_ca: &Path,
     browser: &Mutex<Option<BrowserProof>>,
+    include_auth_time: bool,
 ) -> Response {
     assert!(!has_session_headers(headers));
     assert_eq!(headers[header::CONTENT_TYPE], "application/x-www-form-urlencoded");
@@ -358,13 +374,14 @@ fn token_reply(
     }
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","kid":"test-signing-key","typ":"JWT"}"#);
-    let claims = URL_SAFE_NO_PAD.encode(
-        json!({
-            "iss":issuer, "sub":"opaque-human", "aud":CLIENT_ID,"iat":now,"exp":now+60,
-            "nonce":nonce,
-        })
-        .to_string(),
-    );
+    let mut claims = json!({
+        "iss":issuer, "sub":"opaque-human", "aud":CLIENT_ID,"iat":now,"exp":now+60,
+        "nonce":nonce,
+    });
+    if include_auth_time {
+        claims["auth_time"] = json!(now);
+    }
+    let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
     let input = format!("{header}.{claims}");
     let signature = URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()));
     Json(json!({"id_token":format!("{input}.{signature}"), "access_token":"fixture-access", "token_type":"Bearer"})).into_response()

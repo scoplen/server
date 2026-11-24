@@ -11,7 +11,9 @@ mod id_token;
 pub(crate) mod provider_test;
 mod trust;
 pub use exchange::{DraftExchangeError, verify_claimed_draft_login};
-pub(crate) use exchange::{verify_claimed_activation, verify_claimed_member_link};
+pub(crate) use exchange::{
+    verify_claimed_activation, verify_claimed_device_proof, verify_claimed_member_link,
+};
 pub use trust::{DiscoveryError, TrustedIssuer};
 
 /// Endpoints and issuer identification accepted for a single draft login attempt.

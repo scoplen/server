@@ -60,6 +60,13 @@ struct Claims<'a> {
     exp: i64,
     iat: i64,
     nbf: Option<i64>,
+    auth_time: Option<serde_json::Value>,
+}
+
+pub(super) struct VerifiedIdentity {
+    pub subject: SecretVec,
+    pub auth_time: Option<i64>,
+    pub issued_at: i64,
 }
 
 #[derive(Deserialize)]
@@ -148,7 +155,7 @@ impl<'a> IdToken<'a> {
         jwks: &[u8],
         expected: &ExpectedClaims<'_>,
         matches_nonce: impl FnOnce(&SecretBytes<32>) -> bool,
-    ) -> Result<SecretVec, Error> {
+    ) -> Result<VerifiedIdentity, Error> {
         let invalid = Error::InvalidIdentity;
         let set: JwkSet = serde_json::from_slice(jwks).map_err(|_| invalid)?;
         let mut keys = set.keys.iter().filter(|key| key.eligible(self.header.kid.as_deref()));
@@ -185,9 +192,11 @@ impl<'a> IdToken<'a> {
             return Err(invalid);
         }
         match decode_fixed(&claims.nonce).map(SecretBytes::new) {
-            Some(nonce) if matches_nonce(&nonce) => {
-                Ok(SecretVec::new(claims.sub.into_owned().into_bytes()))
-            }
+            Some(nonce) if matches_nonce(&nonce) => Ok(VerifiedIdentity {
+                subject: SecretVec::new(claims.sub.into_owned().into_bytes()),
+                auth_time: claims.auth_time.as_ref().and_then(serde_json::Value::as_i64),
+                issued_at: claims.iat,
+            }),
             _ => Err(invalid),
         }
     }
@@ -237,7 +246,7 @@ mod tests {
             let compact = sign(signer, header, claims);
             IdToken::parse(&compact)?
                 .verify(&serde_json::to_vec(jwks).unwrap(), &expected, |actual| actual == &nonce)
-                .map(|subject| assert_eq!(subject.as_bytes(), b"opaque-human-subject"))
+                .map(|identity| assert_eq!(identity.subject.as_bytes(), b"opaque-human-subject"))
         };
         assert_eq!(verify(&header, &claims, &key, &jwks), Ok(()));
         assert_eq!(verify(&header, &claims, &wrong, &jwks), Err(Error::InvalidIdentity));

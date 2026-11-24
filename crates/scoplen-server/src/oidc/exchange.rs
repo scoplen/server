@@ -9,7 +9,10 @@ use scoplen_crypto::{SecretBytes, SecretVec, validate_server_origin};
 use scoplen_store::organizations::{
     auth_connection::ClaimedActivation,
     auth_draft_login::{ClaimedDraftLogin, DraftLoginExchange, DraftLoginProvider},
-    member_link::ClaimedLink,
+    member_link::{
+        ClaimedLink,
+        device_proof::{ClaimedDeviceProof, DeviceProofOutcome},
+    },
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -20,7 +23,7 @@ use crate::EnterpriseIdentitySettings;
 
 use super::{
     TrustedIssuer,
-    id_token::{ExpectedClaims, IdToken},
+    id_token::{ExpectedClaims, IdToken, VerifiedIdentity},
     trust::read_json,
 };
 
@@ -137,7 +140,32 @@ pub(crate) async fn verify_claimed_member_link(
         fingerprint: attempt.trust_fingerprint(),
         expires_at_ms: attempt.expires_at_ms(),
     };
-    verify_login(settings, &target, &exchange, |nonce| attempt.matches_nonce(nonce)).await
+    verify_login(settings, &target, &exchange, |nonce| attempt.matches_nonce(nonce))
+        .await
+        .map(|identity| identity.subject)
+}
+
+pub(crate) async fn verify_claimed_device_proof(
+    settings: &EnterpriseIdentitySettings,
+    attempt: &mut ClaimedDeviceProof,
+) -> Result<DeviceProofOutcome, DraftExchangeError> {
+    let exchange = attempt.take_exchange().ok_or(DraftExchangeError::Stale)?;
+    let (issuer, provider) = attempt.provider();
+    let target = LoginTarget {
+        origin: attempt.origin(),
+        issuer,
+        provider,
+        fingerprint: attempt.trust_fingerprint(),
+        expires_at_ms: attempt.expires_at_ms(),
+    };
+    let identity =
+        verify_login(settings, &target, &exchange, |nonce| attempt.matches_nonce(nonce)).await?;
+    let auth_time = identity.auth_time.ok_or(DraftExchangeError::InvalidIdentity)?;
+    Ok(DeviceProofOutcome::Verified {
+        subject: identity.subject,
+        auth_time,
+        issued_at: identity.issued_at,
+    })
 }
 
 async fn verify_login(
@@ -145,7 +173,7 @@ async fn verify_login(
     target: &LoginTarget<'_>,
     exchange: &DraftLoginExchange,
     matches_nonce: impl FnOnce(&SecretBytes<32>) -> bool + Send,
-) -> Result<SecretVec, DraftExchangeError> {
+) -> Result<VerifiedIdentity, DraftExchangeError> {
     let LoginTarget { origin, issuer, provider, expires_at_ms, .. } = *target;
     if !origin.starts_with("https://") || validate_server_origin(origin).is_err() {
         return Err(DraftExchangeError::Stale);
