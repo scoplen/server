@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Native Device transport for Organization-owned Shared vault creation and keys.
+//! Native Device transport for Organization-owned Shared vaults.
 
 use super::{
     AuthenticatedDevice, SyncAuthenticator, SyncBackend, SyncHttpError, SyncHttpState, SyncResult,
-    cbor_response, request_id, storage,
+    cbor_response, parse_uuid, request_id, storage,
 };
 use axum::{
     body::{Body, to_bytes},
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::Response,
 };
@@ -120,6 +120,59 @@ pub(super) async fn read_keys(
     Ok(Some(cbor_response(body)))
 }
 
+pub(super) async fn recipient_roster<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    Path(vault): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let vault = Uuid::from_bytes(parse_uuid(&vault, "vault", &instance)?);
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    require_bodyless(&uri, body, &instance).await?;
+    let roster = state
+        .store
+        .shared_vault_recipient_roster(&device, expires_at, vault)
+        .await
+        .map_err(|error| problem(error, &instance))?;
+    Ok(cbor_response(
+        roster.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
+    ))
+}
+
+pub(super) async fn recipient<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    Path((vault, membership)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let vault = Uuid::from_bytes(parse_uuid(&vault, "vault", &instance)?);
+    let membership = Uuid::from_bytes(parse_uuid(&membership, "membership", &instance)?);
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    require_bodyless(&uri, body, &instance).await?;
+    let recipient = state
+        .store
+        .shared_vault_recipient(&device, expires_at, vault, membership)
+        .await
+        .map_err(|error| problem(error, &instance))?;
+    Ok(cbor_response(
+        recipient.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
+    ))
+}
+
 fn no_query(uri: &Uri, instance: &str) -> SyncResult<()> {
     if uri.query().is_some() {
         return Err(SyncHttpError::invalid(
@@ -134,7 +187,7 @@ pub(super) async fn require_bodyless(uri: &Uri, body: Body, instance: &str) -> S
     no_query(uri, instance)?;
     to_bytes(body, 0)
         .await
-        .map_err(|_| SyncHttpError::invalid(instance, "Vault key reads do not accept a body."))?;
+        .map_err(|_| SyncHttpError::invalid(instance, "Vault reads do not accept a body."))?;
     Ok(())
 }
 

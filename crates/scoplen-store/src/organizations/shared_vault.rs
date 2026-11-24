@@ -2,8 +2,9 @@
 //! Transaction-current creation and key delivery for Organization-owned Shared vaults.
 
 use scoplen_api::sync::{
-    SessionVault, SyncCreateVaultRequest, SyncCreateVaultResponse, SyncSharedVaultKey,
-    SyncSharedVaultKeyDelivery, SyncSharedVaultKeyPublication, VaultKind,
+    MAX_SYNC_VAULT_KEY_EPOCHS, MAX_SYNC_VAULT_RECIPIENTS, SessionVault, SyncCreateVaultRequest,
+    SyncCreateVaultResponse, SyncSharedVaultKey, SyncSharedVaultKeyDelivery,
+    SyncSharedVaultKeyPublication, SyncVaultRecipient, SyncVaultRecipientsResponse, VaultKind,
 };
 use scoplen_crypto::{
     SharedVaultAuthorityContext, SharedVaultAuthorityReceipt, SharedVaultKeyWrap,
@@ -227,6 +228,119 @@ macro_rules! shared_vaults {
                 $actor(&mut tx, expected, expires_at).await?;
                 tx.commit().await?;
                 Ok(vaults)
+            }
+
+            /// Read the roster and served epochs for a current vault administrator.
+            ///
+            /// # Errors
+            /// Rejects missing membership, insufficient authority and incomplete key data.
+            pub async fn shared_vault_recipient_roster(
+                &self, expected: &CurrentPrincipal, expires_at: u64, vault: Uuid,
+            ) -> Result<SyncVaultRecipientsResponse, Error> {
+                let mut tx = self.pool.begin_with($begin).await?;
+                $lock(&mut tx, &expected.account_id, false).await?;
+                $actor(&mut tx, expected, expires_at).await?;
+                let (organization, key_epoch, rotation_pending) =
+                    Self::authorize_shared_vault_admin(&mut tx, &expected.account_id, vault).await?;
+                let epochs = sqlx::query_scalar::<$db, i64>(
+                    "SELECT k.epoch FROM sync_vault_member_keys k
+                     WHERE k.vault_id=$1 AND k.account_id=$2 AND NOT EXISTS (
+                         SELECT 1 FROM sync_vault_retired_epochs e WHERE e.vault_id=k.vault_id AND e.epoch=k.epoch
+                     ) ORDER BY k.epoch LIMIT $3",
+                ).bind(vault.as_bytes().as_slice()).bind(expected.account_id.as_slice())
+                 .bind(i64::try_from(MAX_SYNC_VAULT_KEY_EPOCHS + 1).map_err(|_| Error::StorageUnavailable)?)
+                 .fetch_all(&mut *tx).await?;
+                let served_epochs = epochs.into_iter().map(|epoch| u64::try_from(epoch)
+                    .map_err(|_| Error::StorageUnavailable)).collect::<Result<_,_>>()?;
+                let rows = sqlx::query::<$db>(
+                    "SELECT m.id,m.account_id,b.revision,i.account_signing_public_key,i.account_kem_public_key
+                     FROM organization_shared_vault_admissions a
+                     JOIN organization_shared_vault_recipients r ON r.vault_id=a.vault_id AND r.account_id=a.account_id
+                     JOIN organization_memberships m ON m.id=a.membership_id AND m.id=r.membership_id AND m.account_id=a.account_id
+                     LEFT JOIN sync_account_key_bundles b ON b.account_id=m.account_id
+                     LEFT JOIN identity_accounts i ON i.account_id=m.account_id
+                     WHERE a.vault_id=$1 AND m.organization_id=$2 AND m.status='active'
+                     ORDER BY m.account_id LIMIT $3",
+                ).bind(vault.as_bytes().as_slice()).bind(organization.as_bytes().as_slice())
+                 .bind(i64::try_from(MAX_SYNC_VAULT_RECIPIENTS + 1).map_err(|_| Error::StorageUnavailable)?)
+                 .fetch_all(&mut *tx).await?;
+                let recipients = rows.iter().map(Self::shared_vault_recipient_from_row)
+                    .collect::<Result<_,_>>()?;
+                let roster = SyncVaultRecipientsResponse { key_epoch, rotation_pending, served_epochs, recipients };
+                roster.to_cbor().map_err(|_| Error::StorageUnavailable)?;
+                $actor(&mut tx, expected, expires_at).await?;
+                tx.commit().await?;
+                Ok(roster)
+            }
+
+            /// Read a current Organization member's public key publication for review.
+            ///
+            /// # Errors
+            /// Rejects missing or foreign members, insufficient authority and incomplete key data.
+            pub async fn shared_vault_recipient(
+                &self, expected: &CurrentPrincipal, expires_at: u64, vault: Uuid, membership: Uuid,
+            ) -> Result<SyncVaultRecipient, Error> {
+                let mut tx = self.pool.begin_with($begin).await?;
+                $lock(&mut tx, &expected.account_id, false).await?;
+                $actor(&mut tx, expected, expires_at).await?;
+                let (organization, _, _) =
+                    Self::authorize_shared_vault_admin(&mut tx, &expected.account_id, vault).await?;
+                let row = sqlx::query::<$db>(
+                    "SELECT m.id,m.account_id,b.revision,i.account_signing_public_key,i.account_kem_public_key
+                     FROM organization_memberships m
+                     LEFT JOIN sync_account_key_bundles b ON b.account_id=m.account_id
+                     LEFT JOIN identity_accounts i ON i.account_id=m.account_id
+                     WHERE m.id=$1 AND m.organization_id=$2 AND m.status='active'",
+                ).bind(membership.as_bytes().as_slice()).bind(organization.as_bytes().as_slice())
+                 .fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
+                let recipient = Self::shared_vault_recipient_from_row(&row)?;
+                recipient.validate_for_membership(membership).map_err(|_| Error::StorageUnavailable)?;
+                $actor(&mut tx, expected, expires_at).await?;
+                tx.commit().await?;
+                Ok(recipient)
+            }
+
+            async fn authorize_shared_vault_admin(
+                tx: &mut Transaction<'_, $db>, account: &[u8; 16], vault: Uuid,
+            ) -> Result<(Uuid, u64, bool), Error> {
+                let vault = vault.as_bytes().as_slice();
+                let org = sqlx::query_scalar::<$db, Vec<u8>>(
+                    "SELECT organization_id FROM organization_shared_vaults WHERE vault_id=$1",
+                ).bind(vault).fetch_optional(&mut **tx).await?.ok_or(Error::NotFound)?;
+                let organization = Uuid::from_slice(&org).map_err(|_| Error::StorageUnavailable)?;
+                Self::lock_team(tx, organization).await?;
+                let row = sqlx::query::<$db>(
+                    "SELECT member.role,member.key_epoch,v.rotation_pending
+                     FROM organization_memberships m JOIN sync_vaults v ON v.vault_id=$1
+                     LEFT JOIN organization_shared_vault_recipients r
+                       ON r.vault_id=v.vault_id AND r.membership_id=m.id AND r.account_id=m.account_id
+                     LEFT JOIN organization_shared_vault_admissions a
+                       ON a.vault_id=r.vault_id AND a.account_id=r.account_id AND a.membership_id=m.id
+                     LEFT JOIN sync_vault_members member ON member.vault_id=a.vault_id AND member.account_id=a.account_id
+                     WHERE m.organization_id=$2 AND m.account_id=$3 AND m.status='active'",
+                ).bind(vault).bind(org.as_slice()).bind(account.as_slice()).fetch_optional(&mut **tx)
+                 .await?.ok_or(Error::NotFound)?;
+                if row.try_get::<Option<String>,_>("role")?.as_deref() != Some("admin") {
+                    return Err(Error::PermissionDenied);
+                }
+                let epoch = u64::try_from(row.try_get::<i64,_>("key_epoch")?)
+                    .map_err(|_| Error::StorageUnavailable)?;
+                Ok((organization, epoch, row.try_get("rotation_pending")?))
+            }
+
+            fn shared_vault_recipient_from_row(row: &<$db as sqlx::Database>::Row) -> Result<SyncVaultRecipient, Error> {
+                let id = |column| Uuid::from_slice(&row.try_get::<Vec<u8>,_>(column)?)
+                    .map_err(|_| Error::StorageUnavailable);
+                let key = |column| row.try_get::<Vec<u8>,_>(column)?.try_into()
+                    .map_err(|_| Error::StorageUnavailable);
+                Ok(SyncVaultRecipient {
+                    membership_id: id("id")?,
+                    account_id: id("account_id")?,
+                    recipient_key_revision: u64::try_from(row.try_get::<i64,_>("revision")?)
+                        .map_err(|_| Error::StorageUnavailable)?,
+                    signing_public_key: key("account_signing_public_key")?,
+                    kem_public_key: key("account_kem_public_key")?,
+                })
             }
 
             /// Read the complete eligible key history for the current Device and admission.

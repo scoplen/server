@@ -652,6 +652,27 @@ impl SyncBackend {
         >
     );
     backend_async!(
+        shared_vault_recipient_roster(
+            device: &CurrentPrincipal,
+            expires_at: u64,
+            vault: Uuid,
+        ) -> Result<
+            api::SyncVaultRecipientsResponse,
+            scoplen_store::organizations::OrganizationStoreError,
+        >
+    );
+    backend_async!(
+        shared_vault_recipient(
+            device: &CurrentPrincipal,
+            expires_at: u64,
+            vault: Uuid,
+            membership: Uuid,
+        ) -> Result<
+            api::SyncVaultRecipient,
+            scoplen_store::organizations::OrganizationStoreError,
+        >
+    );
+    backend_async!(
         get_personal_sync_vault_key(
             account_id: key_storage::AccountId,
         )
@@ -797,7 +818,13 @@ fn sync_router<A: SyncAuthenticator>(state: SyncHttpState<A>) -> Router {
         .route("/sync/v1/vaults/{vault}/objects", post(objects::<A>))
         .route("/sync/v1/vaults/{vault}/ack", post(ack::<A>));
     if state.shared_vault_signer.is_some() {
-        router = router.route("/sync/v1/vaults", post(shared_vault::create::<A>));
+        router = router
+            .route("/sync/v1/vaults", post(shared_vault::create::<A>))
+            .route("/sync/v1/vaults/{vault}/recipients", get(shared_vault::recipient_roster::<A>))
+            .route(
+                "/sync/v1/vaults/{vault}/recipients/{membership}",
+                get(shared_vault::recipient::<A>),
+            );
     }
     router.layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES)).with_state(state)
 }

@@ -4,7 +4,8 @@ use super::*;
 use scoplen_api::{
     organization::OrganizationCreateRequest,
     sync::{
-        SyncCreateVaultRequest, SyncCreateVaultResponse, SyncSharedVaultKeyDelivery, VaultKind,
+        SyncCreateVaultRequest, SyncCreateVaultResponse, SyncSharedVaultKeyDelivery,
+        SyncVaultRecipient, SyncVaultRecipientsResponse, VaultKind,
     },
 };
 use scoplen_crypto::{
@@ -50,7 +51,7 @@ macro_rules! candidate {
         let store = $store;
         let directory = $directory;
         let (account, device, personal) = $seed(store).await;
-        let (_, foreign_device, _) = $seed(store).await;
+        let (foreign_account, foreign_device, _) = $seed(store).await;
         let recipient = AccountKemKeyPair::from_private_bytes(&[4; 32]).expect("Account KEM");
         let kem_key: [u8; 32] = recipient.public_key().try_into().expect("X25519 public key");
         sqlx::query("UPDATE identity_accounts SET account_kem_public_key=$1 WHERE account_id=$2")
@@ -153,6 +154,52 @@ macro_rules! candidate {
         problem(&duplicate, 409, "sync.conflict");
         assert!(!ProblemDetails::from_cbor(&duplicate.body).expect("conflict").retryable);
 
+        let roster_path = format!("/sync/v1/vaults/{vault}/recipients");
+        let denied = device_request(address, &read_only, "GET", &roster_path, &[]).await;
+        problem(&denied, 403, "policy.denied");
+        let denied = device_request(address, &foreign, "GET", &roster_path, &[]).await;
+        problem(&denied, 404, "sync.object_not_found");
+        let with_query =
+            device_request(address, &token, "GET", &format!("{roster_path}?page=1"), &[]).await;
+        problem(&with_query, 400, "sync.invalid_request");
+        let with_body = device_request(address, &token, "GET", &roster_path, b"not empty").await;
+        problem(&with_body, 400, "sync.invalid_request");
+        let member_id = Uuid::now_v7();
+        let prospective_path = format!("{roster_path}/{member_id}");
+        let unavailable = device_request(address, &token, "GET", &prospective_path, &[]).await;
+        problem(&unavailable, 404, "sync.object_not_found");
+        sqlx::query(
+            "INSERT INTO organization_memberships
+            (id,organization_id,account_id,status,roles_json,created_at_ms,updated_at_ms)
+            VALUES ($1,$2,$3,'active','[\"member\"]',1,1)",
+        )
+        .bind(member_id.as_bytes().as_slice())
+        .bind(organization.id.as_bytes().as_slice())
+        .bind(foreign_account.as_bytes().as_slice())
+        .execute(store.pool())
+        .await
+        .expect("prospective Membership");
+        let denied = device_request(address, &foreign, "GET", &roster_path, &[]).await;
+        problem(&denied, 403, "policy.denied");
+        let prospective = device_request(address, &token, "GET", &prospective_path, &[]).await;
+        assert_eq!(prospective.status, 200);
+        let prospective =
+            SyncVaultRecipient::from_cbor(&prospective.body).expect("reviewed publication");
+        prospective.validate_for_membership(member_id).expect("bound Membership");
+        assert_eq!(prospective.account_id, foreign_account);
+        assert_eq!(prospective.recipient_key_revision, 1);
+        let roster = device_request(address, &token, "GET", &roster_path, &[]).await;
+        assert_eq!(roster.status, 200);
+        assert!(roster.headers.contains("cache-control: no-store"));
+        let roster = SyncVaultRecipientsResponse::from_cbor(&roster.body).expect("reviewed roster");
+        assert_eq!(roster.served_epochs, [1]);
+        assert_eq!(roster.key_epoch, 1);
+        assert!(!roster.rotation_pending);
+        assert_eq!(roster.recipients.len(), 1);
+        assert_eq!(roster.recipients[0].membership_id, organization.membership.id);
+        assert_eq!(roster.recipients[0].signing_public_key, author.signing_key);
+        assert_eq!(roster.recipients[0].kem_public_key, kem_key);
+
         let session = SyncSessionRequest {
             client_version: "0.1.0".into(),
             model_version: 1,
@@ -221,6 +268,8 @@ macro_rules! candidate {
             .await
             .expect("fixture suspension");
         let withdrawn = device_request(address, &token, "GET", &keys_path, &[]).await;
+        problem(&withdrawn, 404, "sync.object_not_found");
+        let withdrawn = device_request(address, &token, "GET", &prospective_path, &[]).await;
         problem(&withdrawn, 404, "sync.object_not_found");
         let after = device_request(address, &token, "POST", "/sync/v1/session", &session).await;
         assert_eq!(after.status, 200);
