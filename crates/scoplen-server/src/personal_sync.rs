@@ -606,6 +606,11 @@ fn operation_for(method: &Method, uri: &Uri) -> Option<DeviceAccessOperation> {
     let template = match segments.as_slice() {
         ["", "sync", "v1", "session"] => "/sync/v1/session",
         ["", "sync", "v1", "keys"] => "/sync/v1/keys",
+        ["", "sync", "v1", "orgs", organization, "members", membership, "key-publication"]
+            if canonical_id(organization) && canonical_id(membership) =>
+        {
+            "/sync/v1/orgs/{org}/members/{membership}/key-publication"
+        }
         ["", "sync", "v1", "vaults"] => "/sync/v1/vaults",
         ["", "sync", "v1", "vaults", vault, leaf] if canonical_id(vault) => match *leaf {
             "keys" => "/sync/v1/vaults/{vault}/keys",
@@ -1011,6 +1016,15 @@ mod tests {
     }
 
     fn read_only_token(keyring: &DeviceTokenKeyring, account: Uuid, device: Uuid) -> String {
+        scoped_token(keyring, account, device, "sync:read")
+    }
+
+    fn scoped_token(
+        keyring: &DeviceTokenKeyring,
+        account: Uuid,
+        device: Uuid,
+        scope: &str,
+    ) -> String {
         let mut trusted = TrustedDeviceAccessTokenKeys::new(ORIGIN).expect("issuer");
         for key in keyring.verification_keys() {
             trusted.insert(&key.kid, &key.public_key).expect("verification key");
@@ -1023,7 +1037,7 @@ mod tests {
             jti: Uuid::now_v7(),
             cnf_jkt: dpop_jwk_thumbprint(&device_key().public_key_sec1()).expect("thumbprint"),
             org: vec![],
-            scope: "sync:read".into(),
+            scope: scope.into(),
             iat: now,
             exp: now + 600,
         };
@@ -1034,7 +1048,7 @@ mod tests {
             &device_key().public_key_sec1(),
             &claims,
         )
-        .expect("read-only token")
+        .expect("scoped token")
         .as_str()
         .to_owned()
     }

@@ -307,6 +307,39 @@ pub(super) async fn recipient<A: SyncAuthenticator>(
     ))
 }
 
+pub(super) async fn teammate_key_publication<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    Path((organization, membership)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let organization = Uuid::from_bytes(parse_uuid(&organization, "organization", &instance)?);
+    let membership = Uuid::from_bytes(parse_uuid(&membership, "membership", &instance)?);
+    if uri.path() != format!("/sync/v1/orgs/{organization}/members/{membership}/key-publication") {
+        return Err(SyncHttpError::invalid(
+            &instance,
+            "Key publication paths must use canonical UUIDv7.",
+        ));
+    }
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    require_bodyless(&uri, body, &instance).await?;
+    let recipient = state
+        .store
+        .teammate_key_publication(&device, expires_at, organization, membership)
+        .await
+        .map_err(|error| problem(error, &instance))?;
+    Ok(cbor_response(
+        recipient.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
+    ))
+}
+
 fn no_query(uri: &Uri, instance: &str) -> SyncResult<()> {
     if uri.query().is_some() {
         return Err(SyncHttpError::invalid(

@@ -23,7 +23,6 @@ use scoplen_crypto::{
     VaultKey,
 };
 use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
-use scoplen_store::organizations::OrganizationStoreError;
 use scoplen_sync::http::shared_vault_candidate_router;
 
 const CREATE: &str = "/sync/v1/vaults";
@@ -247,11 +246,9 @@ macro_rules! candidate {
         };
         let wire = request.to_cbor().expect("canonical request");
         let kms = kms(directory);
-        let read_only = read_only_token(
-            &store.ensure_device_token_keyring(&*kms).await.expect("keyring"),
-            account,
-            device,
-        );
+        let token_keys = store.ensure_device_token_keyring(&*kms).await.expect("keyring");
+        let read_only = read_only_token(&token_keys, account, device);
+        let write_only = scoped_token(&token_keys, account, device, "sync:write");
         let audit = signer(directory);
         let trusted_audit = audit.verification_key();
         let backend = AuthBackend::$backend(Arc::new((*store).clone()));
@@ -328,12 +325,29 @@ macro_rules! candidate {
             &invitee, expires, ORIGIN, organization.id, invitation_id, Uuid::now_v7(),
             &TeamInvitationAcceptRequest { password },
         ).await.expect("native team admission").membership_id;
-        let verified_peer = store.teammate_key_publication(&invitee, expires, organization.id, organization.membership.id)
-            .await.expect("an invited member can verify keys before receiving the Shared vault");
+        let peer_path = format!("/sync/v1/orgs/{}/members", organization.id);
+        let owner_publication = format!("{peer_path}/{}/key-publication", organization.membership.id);
+        let member_publication = format!("{peer_path}/{member_id}/key-publication");
+        let published = device_request(address, &foreign, "GET", &owner_publication, &[]).await;
+        assert_eq!(published.status, 200);
+        assert!(published.headers.contains("cache-control: no-store"));
+        let verified_peer = SyncVaultRecipient::from_cbor(&published.body)
+            .expect("an invited member can verify keys before receiving the Shared vault");
+        verified_peer.validate_for_membership(organization.membership.id).expect("bound owner Membership");
         assert_eq!(verified_peer.account_id, account);
         assert_eq!(verified_peer.recipient_key_revision, 1);
         assert_eq!(verified_peer.signing_public_key, author.signing_key);
         assert_eq!(verified_peer.kem_public_key, kem_key);
+        let paired = device_request(address, &read_only, "GET", &member_publication, &[]).await;
+        assert_eq!(paired.status, 200);
+        SyncVaultRecipient::from_cbor(&paired.body).expect("teammate publication")
+            .validate_for_membership(member_id).expect("bound invitee Membership");
+        problem(&device_request(address, &write_only, "GET", &member_publication, &[]).await, 403, "policy.denied");
+        problem(&device_request(address, &foreign, "GET", &member_publication, &[]).await, 404, "sync.object_not_found");
+        problem(&device_request(address, &foreign, "GET", &format!("{owner_publication}?extra=1"), &[]).await, 400, "sync.invalid_request");
+        problem(&device_request(address, &foreign, "GET", &owner_publication, &[0]).await, 400, "sync.invalid_request");
+        let invalid = format!("{peer_path}/invalid/key-publication");
+        problem(&device_request(address, &foreign, "GET", &invalid, &[]).await, 400, "sync.invalid_request");
         let prospective_path = format!("{roster_path}/{member_id}");
         let denied = device_request(address, &foreign, "GET", &roster_path, &[]).await;
         problem(&denied, 403, "policy.denied");
@@ -612,10 +626,8 @@ macro_rules! candidate {
         }
         store.change_team_member(&principal, expires, organization.id, member_id, &member.etag, true, false, None)
             .await.expect("native member withdrawal");
-        assert_eq!(store.teammate_key_publication(&invitee, expires, organization.id, organization.membership.id).await,
-            Err(OrganizationStoreError::NotFound));
-        assert_eq!(store.teammate_key_publication(&principal, expires, organization.id, member_id).await,
-            Err(OrganizationStoreError::NotFound));
+        problem(&device_request(address, &foreign, "GET", &owner_publication, &[]).await, 404, "sync.object_not_found");
+        problem(&device_request(address, &token, "GET", &member_publication, &[]).await, 404, "sync.object_not_found");
         let revoked = device_request(address, &foreign, "GET", &keys_path, &[]).await;
         problem(&revoked, 404, "sync.object_not_found");
         for path in [&changes_path, &snapshot_path, &history_path] {

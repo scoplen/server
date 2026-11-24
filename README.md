@@ -56,7 +56,10 @@ authenticated router. The PostgreSQL path has been exercised through HTTP/CBOR a
 17. The API listener mounts the Personal session, account-key read and publication, vault-key read,
 changes, snapshot, version read, signed object write, ACK, and notification routes. It verifies the enrolled
 device token, exact method/path/ath DPoP proof, durable replay claim, current device certificate,
-required scope, and Personal vault ownership. After authentication and scope checks, absent and
+required scope, and Personal vault ownership. Native team Devices can fetch the current public
+keys of a distinct active teammate in the same Organization before Shared vault admission.
+The lookup requires `sync:read` and returns one uncached public key publication.
+After authentication and scope checks, absent and
 foreign Personal vault ids return the same `404 sync.object_not_found` without exposing resource
 metadata. Writes verify the envelope signature and current key epoch; writes and ACKs recheck
 authorization inside the storage transaction. Notifications
