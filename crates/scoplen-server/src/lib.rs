@@ -50,8 +50,8 @@ pub use config::{
 pub use error::ServerError;
 pub use roles::{Role, RoleError, resolve_roles};
 pub use runtime::{
-    PreparedRoles, admit_local_deployment, bootstrap, prepare_roles, reissue_operator_setup,
-    run_roles,
+    PreparedRoles, admit_local_deployment, bootstrap, export_audit_verification_key, prepare_roles,
+    reissue_operator_setup, run_roles,
 };
 
 /// The server's current package version.

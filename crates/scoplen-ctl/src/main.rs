@@ -20,6 +20,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Export audit verification material for a deployment you operate.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
     /// Inspect an existing Plystra Auth instance before connecting an Organization.
     Auth {
         #[command(subcommand)]
@@ -50,10 +55,26 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Print the existing public Ed25519 audit key.
+    VerificationKey {
+        /// Existing server configuration.
+        #[arg(long, default_value = "spl-server.toml", env = "SPL_CONFIG")]
+        config: PathBuf,
+        /// The exact public HTTPS origin of the deployment.
+        #[arg(long)]
+        origin: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Audit { command: AuditCommand::VerificationKey { config, origin } } => {
+            print_audit_key(&config, &origin)
+        }
         Command::Auth { command } => return auth::run(command).await,
         Command::Backup { command } => return backup::run(command).await,
         Command::Doctor { config, ca_certificate } => {
@@ -72,6 +93,18 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn print_audit_key(
+    path: &std::path::Path,
+    origin: &str,
+) -> Result<(), scoplen_server::ServerError> {
+    use std::io::Write;
+
+    let config = scoplen_server::Config::load(path)?;
+    let key = scoplen_server::export_audit_verification_key(&config, origin)?;
+    writeln!(std::io::stdout().lock(), "{key}")?;
+    Ok(())
 }
 
 async fn run(path: &std::path::Path) -> Result<(), scoplen_server::ServerError> {

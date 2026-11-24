@@ -235,6 +235,22 @@ fn hex_bytes(bytes: &[u8]) -> String {
     value
 }
 
+/// Export the public audit key for an explicitly selected deployment.
+///
+/// # Errors
+/// Rejects an origin mismatch or a missing or invalid configured signer.
+pub fn export_audit_verification_key(config: &Config, origin: &str) -> Result<String, ServerError> {
+    if config.public_origin()? != origin {
+        return Err(crate::ConfigError::Invalid(
+            "the requested origin does not match the configured public origin".into(),
+        )
+        .into());
+    }
+    let signer =
+        LocalAuditSigner::load(config.storage.kms_audit_key_file(&config.server.data_dir)?)?;
+    Ok(hex_bytes(&signer.verification_key()))
+}
+
 fn uses_postgres(config: &Config) -> bool {
     config.storage.backend.trim().eq_ignore_ascii_case("postgres")
 }

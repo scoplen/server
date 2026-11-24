@@ -428,6 +428,17 @@ For a personal workspace or a small team, use native Accounts, Devices, invitati
 membership, access policies and encrypted sharing. These workflows run on your Scoplen
 deployment. You can start a team this way and consider enterprise identity later.
 
+To distribute the public audit verification key used for Shared vault receipts, run the
+following on the deployment host, using the deployment's exact public HTTPS origin.
+
+```text
+splctl audit verification-key --config spl-server.toml --origin https://team.example.com
+```
+
+Send the origin and the one-line public key to the recipient over an independently
+authenticated channel. The command reads the existing signer and can run while the server is
+stopped. Keep the audit signing file on the host.
+
 For an Organization that needs corporate sign-in or directory provisioning, the optional
 integration uses your existing Plystra Auth instance. Its administrator manages upstream
 SAML or OIDC connections and SCIM provisioning there. Scoplen remains responsible for

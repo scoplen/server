@@ -121,6 +121,59 @@ fn malformed_bootstrap_configuration_uses_safe_display_before_local_admission() 
     fs::remove_dir_all(directory).expect("remove owned configuration fixture");
 }
 
+#[test]
+fn audit_verification_key_exports_only_the_configured_public_key_without_storage() {
+    const ORIGIN: &str = "https://sharing.example.test:8443";
+    // RFC 8032 test vector 1, used only as disposable fixture material.
+    const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    let directory = std::env::temp_dir().join(format!("spl-audit-key-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&directory).unwrap();
+    let config = directory.join("server.toml");
+    let data = directory.join("unused-data");
+    let key = directory.join("audit-private.key");
+    fs::write(
+        &config,
+        format!(
+            "[server]\npublic_host = 'sharing.example.test'\npublic_port = 8443\ndata_dir = '{}'\n\
+             [storage]\nbackend = 'postgres'\ndatabase_url = 'postgres://fixture@127.0.0.1:1/fixture'\n\
+             [storage.kms]\naudit_key_file = '{}'\n",
+            data.to_string_lossy().replace('\\', "/"),
+            key.to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let run = |origin: &str| {
+        Command::new(env!("CARGO_BIN_EXE_splctl"))
+            .args(["audit", "verification-key", "--config"])
+            .arg(&config)
+            .args(["--origin", origin])
+            .output()
+            .expect("run public CLI")
+    };
+    let mismatch = run("https://sharing.example.test");
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert_eq!(mismatch.stdout.as_slice(), b"");
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("does not match the configured"));
+    for invalid in [None, Some("private-malformed-key")] {
+        if let Some(invalid) = invalid {
+            fs::write(&key, invalid).unwrap();
+        }
+        let failed = run(ORIGIN);
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(failed.stdout.as_slice(), b"");
+        assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-malformed-key"));
+    }
+    fs::write(&key, SEED).unwrap();
+    let exported = run(ORIGIN);
+    assert!(exported.status.success());
+    assert_eq!(exported.stderr.as_slice(), b"");
+    assert_eq!(exported.stdout, format!("{PUBLIC}\n").as_bytes());
+    assert!(!data.exists(), "reading an existing signer must leave storage absent");
+    assert!(fs::read_to_string(&key).unwrap() == SEED, "the signer file must be unchanged");
+    fs::remove_dir_all(directory).unwrap();
+}
+
 fn reissue(config: &std::path::Path) -> Vec<u8> {
     let output = Command::new(env!("CARGO_BIN_EXE_splctl"))
         .args(["bootstrap", "--reissue-pending", "--config"])
