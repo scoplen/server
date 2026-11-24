@@ -1227,6 +1227,83 @@ const SYNC_OBJECT_VERSIONS: TableSpec = TableSpec {
     }],
 };
 
+const ORGANIZATION_SHARED_OBJECT_AUTHOR_EVIDENCE: TableSpec = TableSpec {
+    name: "organization_shared_object_author_evidence",
+    columns: &[
+        ColumnSpec {
+            name: "vault_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "object_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "sequence",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "writer_membership_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "writer_admission_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "writer_account_signing_key",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "device_certificate",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "authority_receipt",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[
+        ForeignKey {
+            source_column: "vault_id",
+            target_table: "sync_object_versions",
+            target_column: "vault_id",
+        },
+        ForeignKey {
+            source_column: "object_id",
+            target_table: "sync_object_versions",
+            target_column: "object_id",
+        },
+        ForeignKey {
+            source_column: "sequence",
+            target_table: "sync_object_versions",
+            target_column: "sequence",
+        },
+        ForeignKey {
+            source_column: "vault_id",
+            target_table: "organization_shared_vaults",
+            target_column: "vault_id",
+        },
+    ],
+    indexes: &[],
+};
+
 const SYNC_ACKS: TableSpec = TableSpec {
     name: "sync_acks",
     columns: &[
@@ -4741,6 +4818,7 @@ const TABLES: &[TableSpec] = &[
     SYNC_VAULT_RETIRED_EPOCHS,
     SYNC_OBJECTS,
     SYNC_OBJECT_VERSIONS,
+    ORGANIZATION_SHARED_OBJECT_AUTHOR_EVIDENCE,
     SYNC_ACKS,
     ACCOUNT_KEY_BUNDLES,
     ACCOUNT_KEY_DEVICE_WRAPS,
@@ -5387,6 +5465,7 @@ mod tests {
             ),
             include_str!("../migrations/sqlite/20261124000000_organization_shared_vaults.sql"),
             include_str!("../migrations/sqlite/20261124010000_shared_vault_key_evidence.sql"),
+            include_str!("../migrations/sqlite/20261124020000_shared_object_author_evidence.sql"),
         ]
         .join("\n")
     }
@@ -5443,6 +5522,7 @@ mod tests {
             ),
             include_str!("../migrations/postgres/20261124000000_organization_shared_vaults.sql"),
             include_str!("../migrations/postgres/20261124010000_shared_vault_key_evidence.sql"),
+            include_str!("../migrations/postgres/20261124020000_shared_object_author_evidence.sql"),
         ]
         .join("\n")
     }

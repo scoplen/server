@@ -2705,6 +2705,140 @@ async fn retention_keeps_current_plus_twenty_and_advances_horizon() {
     remove_test_directory(directory).await;
 }
 
+macro_rules! assert_shared_object_author_evidence_lifetime {
+    ($store:ident) => {{
+        let org = uuid::Uuid::now_v7();
+        let vault = uuid::Uuid::now_v7().into_bytes();
+        let ordinary = uuid::Uuid::now_v7().into_bytes();
+        for id in [vault, ordinary] {
+            sqlx::query("INSERT INTO sync_vaults (vault_id, kind) VALUES ($1, 'shared')")
+                .bind(id.as_slice())
+                .execute($store.pool())
+                .await
+                .expect("create fixture Shared vault");
+            $store.write_sync_batch(id, &[write(1, None, 10)]).await.expect("first version");
+        }
+        sqlx::query(
+            "INSERT INTO organizations (id, name, created_at_ms) VALUES ($1, 'Author fixture', 1)",
+        )
+        .bind(org.as_bytes().as_slice())
+        .execute($store.pool())
+        .await
+        .expect("organization");
+        sqlx::query(
+            "INSERT INTO organization_shared_vaults (vault_id, organization_id) VALUES ($1, $2)",
+        )
+        .bind(vault.as_slice())
+        .bind(org.as_bytes().as_slice())
+        .execute($store.pool())
+        .await
+        .expect("organization owns the Shared vault");
+        let membership = uuid::Uuid::now_v7();
+        let admission = uuid::Uuid::now_v7();
+        let mut receipt = [42_u8; 65];
+        receipt[0] = 1;
+        let insert = "INSERT INTO organization_shared_object_author_evidence
+            (vault_id, object_id, sequence, writer_membership_id, writer_admission_id,
+             writer_account_signing_key, device_certificate, authority_receipt)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
+        let count = "SELECT count(*) FROM organization_shared_object_author_evidence";
+        let object = [1_u8; 16];
+        let proof = |id: [u8; 16], object_id: [u8; 16], seq, bytes: &[u8]| {
+            sqlx::query(insert)
+                .bind(id.to_vec())
+                .bind(object_id.to_vec())
+                .bind(seq)
+                .bind(membership.as_bytes().as_slice())
+                .bind(admission.as_bytes().as_slice())
+                .bind([2_u8; 32].as_slice())
+                .bind([3_u8; 64].as_slice())
+                .bind(bytes.to_vec())
+        };
+        assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one($store.pool()).await.unwrap(), 0);
+        for (id, target, seq, bytes) in [
+            (ordinary, object, 1_i64, receipt),
+            (vault, [9; 16], 1, receipt),
+            (vault, object, 2, receipt),
+            (vault, object, 1, [0; 65]),
+        ] {
+            assert!(proof(id, target, seq, &bytes).execute($store.pool()).await.is_err());
+        }
+        let mut tx = $store.pool().begin().await.expect("transaction");
+        sqlx::query(
+            "INSERT INTO sync_object_versions
+            (vault_id, object_id, sequence, envelope, tombstone, written_at_ms, key_epoch)
+            VALUES ($1, $2, 2, $3, false, 1, 1)",
+        )
+        .bind(vault.as_slice())
+        .bind(object.as_slice())
+        .bind([8_u8; 16].as_slice())
+        .execute(&mut *tx)
+        .await
+        .expect("insert a new version");
+        proof(vault, object, 2, &receipt).execute(&mut *tx).await.expect("write proof");
+        tx.rollback().await.expect("rollback");
+        assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one($store.pool()).await.unwrap(), 0);
+        assert_eq!($store.sync_versions(vault, object).await.unwrap().len(), 1);
+        proof(vault, object, 1, &receipt)
+            .execute($store.pool())
+            .await
+            .expect("store the exact proof once");
+        assert!(proof(vault, object, 1, &receipt).execute($store.pool()).await.is_err());
+
+        let current = $store.write_sync_batch(vault, &[tombstone(1, 1)]).await.expect("tombstone");
+        assert_eq!(current[0].sequence, 2);
+        proof(vault, object, 2, &receipt).execute($store.pool()).await.expect("tombstone proof");
+        let after_previous_version = now_ms() + VERSION_RETENTION_DAYS * 86_400_000 + 1_000;
+        let report = $store
+            .purge_sync_history(vault, None, after_previous_version)
+            .await
+            .expect("age retention");
+        assert_eq!(report.pruned_versions, 1);
+        let retained: (i64, Vec<u8>) = sqlx::query_as(
+            "SELECT sequence, authority_receipt FROM organization_shared_object_author_evidence",
+        )
+        .fetch_one($store.pool())
+        .await
+        .expect("current proof remains");
+        assert_eq!(retained, (2, receipt.to_vec()));
+        let report = $store
+            .purge_sync_history(vault, Some(2), after_previous_version)
+            .await
+            .expect("tombstone retention");
+        assert_eq!(report.purged_tombstones, 1);
+        assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one($store.pool()).await.unwrap(), 0);
+        assert_eq!($store.sync_versions(ordinary, object).await.unwrap().len(), 1);
+    }};
+}
+
+#[tokio::test]
+async fn sqlite_shared_object_author_evidence_follows_retained_version() {
+    let directory = test_directory();
+    let store = SqliteStore::open(&directory.join("scoplen.sqlite")).await.expect("open store");
+    assert_shared_object_author_evidence_lifetime!(store);
+    store.pool().close().await;
+    remove_test_directory(directory).await;
+}
+
+#[cfg(feature = "postgres-integration")]
+#[tokio::test]
+async fn postgres_shared_object_author_evidence_follows_retained_version() {
+    let database = std::env::var("SCOPLEN_TEST_DATABASE_URL").expect("PostgreSQL fixture URL");
+    let pool = sqlx::PgPool::connect(&database).await.expect("fixture admin pool");
+    let schema = format!("author_evidence_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&pool).await.expect("owned schema");
+    let mut url = url::Url::parse(&database).expect("fixture URL");
+    url.query_pairs_mut().append_pair("options", &format!("-csearch_path={schema}"));
+    let store = PostgresStore::connect(url.as_str()).await.expect("open PostgreSQL");
+    assert_shared_object_author_evidence_lifetime!(store);
+    store.pool().close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .expect("remove owned schema");
+    pool.close().await;
+}
+
 #[tokio::test]
 async fn acknowledged_or_expired_tombstones_are_purged_atomically() {
     let directory = test_directory();
