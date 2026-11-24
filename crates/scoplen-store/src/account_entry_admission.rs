@@ -82,6 +82,8 @@ pub enum AccountEntryEndpoint {
     OrganizationAuthLinkWithdraw = 62,
     OrganizationAuthDeviceProofStart = 63,
     OrganizationAuthDeviceProofAbandon = 64,
+    OrganizationAuthGovernanceEnable = 65,
+    OrganizationAuthGovernanceDisable = 66,
 }
 
 /// Non-identifying admission result; the delay always uses the common 1..300 range.

@@ -36,9 +36,10 @@ use url::form_urlencoded;
 use crate::{EnterpriseIdentitySettings, TrustedIssuerSettings};
 
 #[path = "../../../scoplen-ctl/tests/common/https.rs"]
-mod https;
+pub(crate) mod https;
 
-const CLIENT_ID: &str = "draft+id:";
+pub(crate) const CLIENT_ID: &str = "draft+id:";
+pub(crate) const SUBJECT: &str = "usr_Fixture";
 const CLIENT_SECRET: &str = " secret:+% ";
 pub(crate) const NONCE: [u8; 32] = [31; 32];
 const VERIFIER: [u8; 32] = [32; 32];
@@ -376,7 +377,7 @@ fn token_reply(
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","kid":"test-signing-key","typ":"JWT"}"#);
     let mut claims = json!({
-        "iss":issuer, "sub":"opaque-human", "aud":CLIENT_ID,"iat":now,"exp":now+60,
+        "iss":issuer, "sub":SUBJECT, "aud":CLIENT_ID,"iat":now,"exp":now+60,
         "nonce":nonce,
     });
     if include_auth_time {

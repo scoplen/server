@@ -166,6 +166,11 @@ fn classification(
         "organization.user_ca_krl_activated" => {
             (Authorization, "authority_id", Some(Kind::CertificateAuthority), ActorKind::System)
         }
+        "organization.auth_governance_enabled"
+        | "organization.auth_governance_disabled"
+        | "organization.auth_governance_needs_review" => {
+            (Authorization, "organization_id", Some(Kind::Organization), ActorKind::Browser)
+        }
         "organization.certificate_issued" => {
             (Authorization, "certificate_id", Some(Kind::Certificate), ActorKind::Device)
         }

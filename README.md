@@ -544,6 +544,17 @@ login issuer, `origin` to its canonical HTTPS server-plane origin without a trai
 slash, `addresses` to the allowed CIDRs, and `ca_certificate` to a PEM file if required.
 Run `spl-server --validate-config` on the same settings used by all API replicas.
 
+An Owner with a fresh native Account-browser session and `auth-governance:manage`
+can read or change `/api/v1/orgs/{org}/auth-governance`. Enable it with a `PUT` containing
+the reviewed active login `connection_revision` and a dedicated Auth `api_key`. Use
+`If-None-Match: *` for initial enablement and the current strong `If-Match` for
+replacement. The server verifies the reviewed installation before saving the encrypted
+key. Both new certificate requests and recovery of a previous result require live Auth
+permission for every target Host. A login revision change retires the key and keeps the
+requirement armed pending review. To disable it, send `DELETE` with the current ETag.
+Both writes require the exact browser Origin and a native password sign-in within
+five minutes. After an uncertain write, read the current setting before resubmitting.
+
 API clients use `/api/v1/orgs/{org}/auth-connection-draft`. Use a Device or Account-browser session with
 `auth-drafts:manage` and a fresh DPoP proof. Current Organization policy must permit the
 operation. A browser mutation also needs the deployment's trusted Origin.

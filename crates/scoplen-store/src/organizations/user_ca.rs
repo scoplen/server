@@ -3,11 +3,15 @@
 
 use super::{
     CurrentPrincipal, OrganizationStoreError as Error, PostgresStore, SqliteStore, Uuid,
-    append_audit_event_in_postgres_transaction, append_audit_event_in_transaction, check_identity,
-    inventory::Graph, now_ms, postgres_principal, sqlite_principal, timestamp,
+    append_audit_event_in_postgres_transaction, append_audit_event_in_transaction,
+    auth_governance::ProviderTrust, check_identity, inventory::Graph,
+    member_link::device_proof::DeviceSignIn, now_ms, postgres_principal, sqlite_principal,
+    timestamp,
 };
 use crate::kms::KeyManagementService;
 use scoplen_api::{
+    auth_connection::{ConnectionStatus, ConnectionTarget},
+    auth_governance::{GovernanceStatus, ReviewedGovernanceBinding},
     certificate::{CertificateIssuanceRequest, CertificateIssuanceResponse, CertificateTargets},
     control_plane::ConnectAuthorization,
     inventory::InventoryType,
@@ -16,11 +20,51 @@ use scoplen_api::{
     user_ca::{UserCaCreateRequest, UserCaPage, UserCaResource, user_ca_fingerprint},
 };
 use scoplen_ca::{LocalUserCa, UserCertificateContext, verify_stored_user_certificate};
+use scoplen_crypto::SecretVec;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Sqlite, Transaction};
-use std::{collections::BTreeSet, fmt::Write as _, net::IpAddr};
+use std::{collections::BTreeSet, fmt::Write as _, future::Future, net::IpAddr, sync::Arc};
 
 mod krl;
+
+/// An authenticated, same-Organization snapshot assembled before the network decision.
+#[derive(PartialEq, Eq)]
+pub struct CertificateGovernance {
+    pub target: ConnectionTarget,
+    pub binding: ReviewedGovernanceBinding,
+    pub fingerprint: [u8; 32],
+    pub hosts: Vec<Uuid>,
+    pub subject: SecretVec,
+    pub credential: SecretVec,
+    revision: Uuid,
+    proof_version: [u8; 32],
+    inventory_revision: u64,
+    inventory_sequence: u64,
+}
+
+struct CertificateAccess {
+    evaluated_at: i64,
+    sign_in: Option<DeviceSignIn>,
+    not_after: Option<u64>,
+    governance: Option<CertificateGovernance>,
+}
+
+impl CertificateAccess {
+    fn confirm_current(&self, trust: &impl ProviderTrust) -> Result<(), Error> {
+        let now = now_ms()?;
+        if self
+            .sign_in
+            .as_ref()
+            .is_some_and(|proof| !proof.is_current(now, &|issuer| trust.login(issuer)))
+            || self.governance.as_ref().is_some_and(|review| {
+                trust.decision(&review.target.issuer) != Some(review.fingerprint)
+            })
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+}
 
 fn digest(
     origin: &str,
@@ -147,7 +191,7 @@ macro_rules! user_ca {
                 tx.commit().await?;Ok(page)
             }
 
-            async fn authorize_user_certificate_targets(tx:&mut Transaction<'_,$db>,graph:&mut Graph,expected:&CurrentPrincipal,org:Uuid,request:&CertificateIssuanceRequest,source:IpAddr)->Result<Option<u64>,Error> {
+            async fn authorize_user_certificate_targets(tx:&mut Transaction<'_,$db>,graph:&mut Graph,expected:&CurrentPrincipal,org:Uuid,request:&CertificateIssuanceRequest,source:IpAddr)->Result<(Option<u64>,BTreeSet<Uuid>),Error> {
                 let mut hosts=BTreeSet::new();
                 match &request.targets {
                     CertificateTargets::Hosts(ids)=>hosts.extend(ids.iter().copied()),
@@ -163,7 +207,7 @@ macro_rules! user_ca {
                     }
                 }
                 let mut not_after:Option<u64>=None;
-                for id in hosts {
+                for &id in &hosts {
                     let (object,_)=Self::inventory_object(tx,org,id).await?;
                     if object.object_type!=InventoryType::Host.object_type() || !Self::inventory_readable(tx,graph,&object).await? {return Err(Error::NotFound);}
                     let grants=if matches!(request.targets,CertificateTargets::Hosts(_)) {
@@ -175,7 +219,42 @@ macro_rules! user_ca {
                         ConnectAuthorization::Allow{not_after:None}=>{},
                     }
                 }
-                Ok(not_after)
+                Ok((not_after,hosts))
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            async fn certificate_access(tx:&mut Transaction<'_,$db>,expected:&CurrentPrincipal,expires_at:u64,org:Uuid,
+                request:&CertificateIssuanceRequest,source:IpAddr,kms:&dyn KeyManagementService,trust:&impl ProviderTrust
+            )->Result<CertificateAccess,Error> {
+                let (current,_,inventory_revision,inventory_sequence)=Self::inventory_owner(tx,expected,expires_at,org,true).await?;
+                let now=now_ms()?;
+                let sign_in=Self::current_device_sign_in(tx,&current,Uuid::from_bytes(expected.device_id),now,&|issuer| trust.login(issuer),kms).await?;
+                let mut graph=Self::inventory_graph(tx,current,now).await?;
+                graph.sso_authenticated_at_ms=sign_in.as_ref().map(|proof|proof.authenticated_at_ms);
+                let (not_after,hosts)=Self::authorize_user_certificate_targets(tx,&mut graph,expected,org,request,source).await?;
+                let mut governance=None;
+                if let Some(record)=Self::governance_record(tx,org).await? {
+                    match &record.setting.status {
+                        GovernanceStatus::Disabled => {},
+                        GovernanceStatus::NeedsReview(_) => return Err(Error::PermissionDenied),
+                        GovernanceStatus::Enabled(binding) => {
+                            if hosts.is_empty() || hosts.len()>100 { return Err(Error::PermissionDenied); }
+                            let proof=sign_in.as_ref().ok_or(Error::PermissionDenied)?;
+                            let connection=Self::auth_connection_head(tx,org).await?
+                                .filter(|head|head.status==ConnectionStatus::Active && head.id==binding.connection_revision)
+                                .ok_or(Error::PermissionDenied)?;
+                            let fingerprint=record.fingerprint.ok_or(Error::StorageUnavailable)?;
+                            if trust.decision(&connection.target.issuer)!=Some(fingerprint) { return Err(Error::PermissionDenied); }
+                            governance=Some(CertificateGovernance {
+                                target:connection.target,binding:binding.clone(),fingerprint,
+                                hosts:hosts.into_iter().collect(),subject:SecretVec::new(proof.subject.as_bytes().to_vec()),
+                                credential:record.open(kms)?,revision:record.setting.revision,proof_version:proof.version,
+                                inventory_revision,inventory_sequence,
+                            });
+                        }
+                    }
+                }
+                Ok(CertificateAccess { evaluated_at:now,sign_in,not_after,governance })
             }
 
             /// Issue one real D-88/D-90 certificate after current direct-path authorization.
@@ -184,19 +263,36 @@ macro_rules! user_ca {
             /// Denied/foreign targets disclose no certificate; unknown COMMIT supports only
             /// explicit original-key/body confirmation, which rechecks current authority.
             #[allow(clippy::too_many_arguments)]
-            pub async fn issue_organization_user_certificate(&self,expected:&CurrentPrincipal,expires_at:u64,origin:&str,org:Uuid,key:Uuid,request:&CertificateIssuanceRequest,source:IpAddr,kms:&dyn KeyManagementService,
-                trust:impl Fn(&str)->Option<[u8;32]> + Send + Sync)->Result<CertificateIssuanceResponse,Error> {
+            pub async fn issue_organization_user_certificate<F>(&self,expected:&CurrentPrincipal,expires_at:u64,origin:&str,org:Uuid,key:Uuid,request:&CertificateIssuanceRequest,source:IpAddr,kms:&dyn KeyManagementService,
+                trust:&impl ProviderTrust,check:impl FnOnce(Arc<CertificateGovernance>)->F + Send)->Result<CertificateIssuanceResponse,Error>
+            where F: Future<Output=Result<Vec<String>,Error>> + Send {
                 scoplen_model::validate_uuid_v7(key).map_err(|_|Error::InvalidRequest)?;
                 let canonical=request.to_json().map_err(|_|Error::InvalidRequest)?;
                 let digest=digest(origin,expected,org,"certificates",&canonical);
                 let mut tx=self.pool.begin_with($begin).await?;
                 Self::activate_user_ca_krls(&mut tx).await?;
-                let (current,_,_,_)=Self::inventory_owner(&mut tx,expected,expires_at,org,true).await?;
-                let now=now_ms()?;
-                let sign_in=Self::current_device_sign_in(&mut tx,&current,Uuid::from_bytes(expected.device_id),now,&trust,kms).await?;
-                let mut graph=Self::inventory_graph(&mut tx,current,now).await?;
-                graph.sso_authenticated_at_ms=sign_in.as_ref().map(|proof|proof.authenticated_at_ms);
-                let authorization_not_after=Self::authorize_user_certificate_targets(&mut tx,&mut graph,expected,org,request,source).await?;
+                let mut access=Self::certificate_access(&mut tx,expected,expires_at,org,request,source,kms,trust).await?;
+                let decisions=if let Some(review)=access.governance.take() {
+                    let expected_review=Arc::new(review);
+                    tx.rollback().await?;
+                    let decisions=check(Arc::clone(&expected_review)).await?;
+                    if decisions.len()!=expected_review.hosts.len()
+                        || decisions.iter().collect::<BTreeSet<_>>().len()!=decisions.len()
+                        || decisions.iter().any(|id|id.len()>128 || !id.strip_prefix("dec_")
+                            .is_some_and(|suffix|!suffix.is_empty() && suffix.bytes().all(|b|b.is_ascii_alphanumeric()))) {
+                        return Err(Error::StorageUnavailable);
+                    }
+                    tx=self.pool.begin_with($begin).await?;
+                    Self::activate_user_ca_krls(&mut tx).await?;
+                    let after=Self::certificate_access(&mut tx,expected,expires_at,org,request,source,kms,trust).await?;
+                    if after.governance.as_ref()!=Some(expected_review.as_ref()) || after.not_after!=access.not_after {
+                        return Err(Error::PermissionDenied);
+                    }
+                    access=after;
+                    decisions
+                } else { Vec::new() };
+                let now=access.evaluated_at;
+                let authorization_not_after=access.not_after;
                 let row=sqlx::query("SELECT id,encrypted_seed,response_json,last_serial FROM organization_user_cas WHERE organization_id=$1")
                     .bind(org.as_bytes().as_slice()).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
                 let authority=super::inventory::row_uuid(&row,"id")?;
@@ -222,7 +318,7 @@ macro_rules! user_ca {
                         if revoked_expiry.as_slice()!=expiry.to_be_bytes() {return Err(Error::StorageUnavailable);}
                         return Err(Error::CertificateRevoked);
                     }
-                    if let Some(proof)=&sign_in && !proof.is_current(now_ms()?,&trust) {return Err(Error::PermissionDenied);}
+                    access.confirm_current(trust)?;
                     tx.commit().await?;return Ok(resource);
                 }
                 let unverified:i64=sqlx::query_scalar("SELECT COUNT(*) FROM organization_user_certificates WHERE organization_id=$1 AND authority_id=$2 AND valid_before IS NULL")
@@ -239,6 +335,7 @@ macro_rules! user_ca {
                 let serial=u64::from_be_bytes(last_serial).checked_add(1).ok_or(Error::StorageUnavailable)?;
                 let signer=LocalUserCa::open(&row.try_get::<Vec<u8>,_>("encrypted_seed")?,kms.key_encryption_key(),org,authority).map_err(|_|Error::StorageUnavailable)?;
                 if signer.public_key().map_err(|_|Error::StorageUnavailable)?!=metadata.public_key {return Err(Error::StorageUnavailable);}
+                access.confirm_current(trust)?;
                 let id=Uuid::now_v7();
                 let certificate=signer.issue(request,&UserCertificateContext{organization:org,account:Uuid::from_bytes(expected.account_id),device:Uuid::from_bytes(expected.device_id),certificate:id,serial,now_seconds,authorization_not_after}).map_err(|_|Error::StorageUnavailable)?;
                 let expiry=verify_stored_user_certificate(&certificate,&metadata.public_key,org,Uuid::from_bytes(expected.account_id),Uuid::from_bytes(expected.device_id),id,serial).map_err(|_|Error::StorageUnavailable)?;
@@ -250,11 +347,16 @@ macro_rules! user_ca {
                     .bind(org.as_bytes().as_slice()).bind(authority.as_bytes().as_slice()).bind(serial.to_be_bytes().as_slice()).execute(&mut *tx).await?;
                 sqlx::query("INSERT INTO organization_user_certificates (organization_id,id,authority_id,account_id,device_id,serial,response_json,created_at_ms,valid_before) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
                     .bind(org.as_bytes().as_slice()).bind(id.as_bytes().as_slice()).bind(authority.as_bytes().as_slice()).bind(expected.account_id.as_slice()).bind(expected.device_id.as_slice()).bind(serial.to_be_bytes().as_slice()).bind(&response).bind(now).bind(expiry.to_be_bytes().as_slice()).execute(&mut *tx).await?;
-                let event=serde_json::to_vec(&serde_json::json!({"action":"organization.certificate_issued","organization_id":org,"authority_id":authority,"certificate_id":id,"account_id":Uuid::from_bytes(expected.account_id),"device_id":Uuid::from_bytes(expected.device_id),"serial":serial})).map_err(|_|Error::StorageUnavailable)?;
+                let mut event=serde_json::json!({"action":"organization.certificate_issued","organization_id":org,"authority_id":authority,"certificate_id":id,"account_id":Uuid::from_bytes(expected.account_id),"device_id":Uuid::from_bytes(expected.device_id),"serial":serial});
+                if let Some(review)=&access.governance {
+                    let references=review.hosts.iter().zip(decisions).map(|(host_id,decision_id)|serde_json::json!({"host_id":host_id,"decision_id":decision_id})).collect::<Vec<_>>();
+                    event["governance"]=serde_json::json!({"revision":review.revision,"decisions":references});
+                }
+                let event=serde_json::to_vec(&event).map_err(|_|Error::StorageUnavailable)?;
                 $audit(&mut tx,org.into_bytes(),&event,now).await.map_err(|_|Error::StorageUnavailable)?;
                 Self::append_user_ca_receipt(&mut tx,expected,org,key,now,&digest,&response).await?;
                 check_identity($principal(&mut tx,expected.device_id).await?,expected,expires_at)?;
-                if let Some(proof)=&sign_in && !proof.is_current(now_ms()?,&trust) {return Err(Error::PermissionDenied);}
+                access.confirm_current(trust)?;
                 tx.commit().await.map_err(|_|Error::CommitOutcomeUnknown)?;
                 Ok(resource)
             }

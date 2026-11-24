@@ -13,6 +13,7 @@ use scoplen_api::{
     organization::{OrganizationListQuery, OrganizationResource},
 };
 use scoplen_crypto::{DeviceCertificate, SecretBytes, SecretVec};
+use sha2::{Digest as _, Sha256};
 
 use super::{
     ActiveConnection, ConnectionTarget, DraftLoginProvider, Error, Postgres, PostgresStore, Row,
@@ -106,6 +107,8 @@ fn subject_aad(ids: [Uuid; 6], generation: i64, authenticated_at: i64, usage: u8
 /// Device evidence authenticated under the current local issuance transaction.
 pub(in crate::organizations) struct DeviceSignIn {
     pub authenticated_at_ms: i64,
+    pub subject: SecretVec,
+    pub version: [u8; 32],
     expires_at_ms: i64,
     issuer: String,
     fingerprint: [u8; 32],
@@ -201,18 +204,24 @@ macro_rules! device_proofs {
                     .bind(org.id.as_bytes().as_slice()).bind(member.as_bytes().as_slice()).bind(account.as_bytes().as_slice())
                     .bind(device.as_bytes().as_slice()).bind(now).fetch_optional(&mut **tx).await?;
                 let Some(row)=row else { return Ok(None) };
-                let proof=DeviceSignIn {
-                    authenticated_at_ms:row.try_get("authenticated_at_ms")?,
-                    expires_at_ms:row.try_get("expires_at_ms")?,
-                    issuer:row.try_get("issuer")?,
-                    fingerprint:row.try_get::<Vec<u8>,_>("trust_fingerprint")?.try_into().map_err(|_|Error::StorageUnavailable)?,
-                };
-                if proof.authenticated_at_ms>now { return Err(Error::StorageUnavailable) }
-                if !proof.is_current(now,trust) { return Ok(None) }
+                let authenticated_at_ms=row.try_get("authenticated_at_ms")?;
+                if authenticated_at_ms>now { return Err(Error::StorageUnavailable) }
+                let issuer: String=row.try_get("issuer")?;
+                let fingerprint: [u8;32]=row.try_get::<Vec<u8>,_>("trust_fingerprint")?.try_into().map_err(|_|Error::StorageUnavailable)?;
+                if trust(&issuer) != Some(fingerprint) { return Ok(None) }
                 let ids=[org.id,member,account,device,row_uuid(&row,"link_id")?,row_uuid(&row,"connection_revision")?];
                 let generation=row.try_get("link_generation")?;
-                auth_envelope::open(&row.try_get::<Vec<u8>,_>("encrypted_subject")?,1..=255,
-                    |usage|subject_aad(ids,generation,proof.authenticated_at_ms,usage),kms)?;
+                let encrypted: Vec<u8>=row.try_get("encrypted_subject")?;
+                let subject=auth_envelope::open(&encrypted,1..=255,
+                    |usage|subject_aad(ids,generation,authenticated_at_ms,usage),kms)?;
+                let proof=DeviceSignIn {
+                    authenticated_at_ms,
+                    subject,
+                    version:Sha256::digest(&encrypted).into(),
+                    expires_at_ms:row.try_get("expires_at_ms")?,
+                    issuer,
+                    fingerprint,
+                };
                 Ok(Some(proof))
             }
 

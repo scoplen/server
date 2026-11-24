@@ -9,6 +9,7 @@ use scoplen_api::{
 };
 
 use super::*;
+mod governance;
 use crate::account_entry::tests::registration::{
     admission::admit_test_device,
     team::inventory::{create_asset, user_ca},
@@ -210,7 +211,9 @@ async fn device_proof_lifecycle(f: &Fixture) {
     let (started, path) = request.complete(&tls, &browser, &other, &provider).await;
     let verified = send(&tls, &browser, "GET", &path, &[], &[]).await;
     let public = std::str::from_utf8(&verified.body).unwrap();
-    assert!(!public.contains("opaque-human") && !public.contains("fixture-access"));
+    assert!(
+        !public.contains(crate::oidc::provider_test::SUBJECT) && !public.contains("fixture-access")
+    );
     let verified =
         DeviceProofAttempt::from_http_json(&verified.body, &started.proof, metadata(&verified))
             .unwrap();

@@ -4187,6 +4187,61 @@ const ORGANIZATION_AUTH_DEVICE_PROOFS: TableSpec = TableSpec {
     }],
 };
 
+const ORGANIZATION_AUTH_GOVERNANCE: TableSpec = TableSpec {
+    name: "organization_auth_governance",
+    columns: &[
+        ColumnSpec {
+            name: "organization_id",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "revision",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec { name: "status", kind: LogicalType::Text, nullable: false, primary_key: false },
+        ColumnSpec {
+            name: "connection_revision",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "application_id",
+            kind: LogicalType::Text,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "installation_id",
+            kind: LogicalType::Text,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "trust_fingerprint",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "credential",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[ForeignKey {
+        source_column: "organization_id",
+        target_table: "organizations",
+        target_column: "id",
+    }],
+    indexes: &[],
+};
+
 const ORGANIZATION_AUTH_LINK_COMPARISON_KEYS: TableSpec = TableSpec {
     name: "organization_auth_link_comparison_keys",
     columns: &[
@@ -5007,6 +5062,7 @@ const TABLES: &[TableSpec] = &[
     ORGANIZATION_AUTH_LINK_ATTEMPTS,
     ORGANIZATION_AUTH_DEVICE_ATTEMPTS,
     ORGANIZATION_AUTH_DEVICE_PROOFS,
+    ORGANIZATION_AUTH_GOVERNANCE,
     ORGANIZATION_AUTH_CONNECTION_RECEIPTS,
     ORGANIZATION_INVENTORY_ACKS,
     ORGANIZATION_GROUPS,
@@ -5712,6 +5768,8 @@ mod tests {
             include_str!("../migrations/sqlite/20261124000000_organization_shared_vaults.sql"),
             include_str!("../migrations/sqlite/20261124010000_shared_vault_key_evidence.sql"),
             include_str!("../migrations/sqlite/20261124020000_shared_object_author_evidence.sql"),
+            include_str!("../migrations/sqlite/20261124030000_organization_auth_device_proofs.sql"),
+            include_str!("../migrations/sqlite/20261125000000_organization_auth_governance.sql"),
         ]
         .join("\n")
     }
@@ -5769,6 +5827,10 @@ mod tests {
             include_str!("../migrations/postgres/20261124000000_organization_shared_vaults.sql"),
             include_str!("../migrations/postgres/20261124010000_shared_vault_key_evidence.sql"),
             include_str!("../migrations/postgres/20261124020000_shared_object_author_evidence.sql"),
+            include_str!(
+                "../migrations/postgres/20261124030000_organization_auth_device_proofs.sql"
+            ),
+            include_str!("../migrations/postgres/20261125000000_organization_auth_governance.sql"),
         ]
         .join("\n")
     }

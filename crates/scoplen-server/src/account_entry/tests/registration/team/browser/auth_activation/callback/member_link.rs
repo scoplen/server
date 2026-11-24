@@ -196,7 +196,9 @@ async fn link_lifecycle(f: &Fixture) {
     let confirmed = confirm_link(&tls, &original, &first.attempt, &key).await;
     assert_eq!(confirmed.status, 201);
     let public = std::str::from_utf8(&confirmed.body).unwrap();
-    assert!(!public.contains("opaque-human") && !public.contains("fixture-access"));
+    assert!(
+        !public.contains(crate::oidc::provider_test::SUBJECT) && !public.contains("fixture-access")
+    );
     let link = MemberLink::from_http_json(&confirmed.body, context, metadata(&confirmed)).unwrap();
     let recovered = confirm_link(&tls, &original, &first.attempt, &key).await;
     assert_eq!(recovered.status, 201);

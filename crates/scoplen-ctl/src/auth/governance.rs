@@ -8,7 +8,7 @@ use std::{
 };
 
 use scoplen_control::governance::{
-    GovernanceClient, MAX_GOVERNED_HOSTS, valid_auth_identifier, validate_origin,
+    GovernanceClient, GovernanceError, MAX_GOVERNED_HOSTS, valid_auth_identifier, validate_origin,
 };
 use uuid::{Uuid, Variant};
 use zeroize::Zeroizing;
@@ -28,11 +28,12 @@ pub(super) async fn check(
     let hosts = reviewed_hosts(probe_hosts)?;
     let (credential, subject) = read_input(!hosts.is_empty())?;
     let client = GovernanceClient::new(diagnostic_client(ca)?, origin, &credential)?;
-    let verified = client.verify(client_id, space_id).await?;
+    let verified = client.verify(client_id, space_id).await.map_err(GovernanceError::message)?;
     let mut report = serde_json::to_value(verified.binding())
         .map_err(|_| "could not encode the reviewed installation.")?;
     if !hosts.is_empty() {
-        let decisions = verified.check_hosts(&subject, &hosts).await?;
+        let decisions =
+            verified.check_hosts(&subject, &hosts).await.map_err(GovernanceError::message)?;
         if let [decision] = decisions.as_slice() {
             report["decision_id"] = serde_json::json!(decision.decision_id);
         } else {
