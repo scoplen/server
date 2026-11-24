@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Native Device transport for Organization-owned Shared vault creation and keys.
+
+use super::{
+    AuthenticatedDevice, SyncAuthenticator, SyncBackend, SyncHttpError, SyncHttpState, SyncResult,
+    cbor_response, request_id, storage,
+};
+use axum::{
+    body::{Body, to_bytes},
+    extract::State,
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    response::Response,
+};
+use scoplen_api::sync::{MAX_SYNC_VAULT_CREATE_BODY_BYTES, SyncCreateVaultRequest};
+use scoplen_store::{
+    device_authentication::CurrentPrincipal,
+    organizations::{OrganizationStoreError as StoreError, shared_vault::SharedVaultCreateError},
+};
+use uuid::Uuid;
+
+pub(super) struct ProfileAuthentication {
+    pub identity: AuthenticatedDevice,
+    pub expires_at: Option<u64>,
+    pub native: Option<(CurrentPrincipal, u64)>,
+}
+
+pub(super) async fn authenticate_profile<A: SyncAuthenticator>(
+    state: &SyncHttpState<A>,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    instance: &str,
+) -> SyncResult<ProfileAuthentication> {
+    if state.shared_vault_signer.is_some() {
+        let (device, expires_at) = state
+            .authenticator
+            .authenticate_shared_vault(method, uri, headers)
+            .await
+            .map_err(|error| SyncHttpError::from_auth(error, instance))?;
+        let identity =
+            AuthenticatedDevice { device_id: device.device_id, account_id: device.account_id };
+        Ok(ProfileAuthentication {
+            identity,
+            expires_at: Some(expires_at),
+            native: Some((device, expires_at)),
+        })
+    } else {
+        let (identity, expires_at) = state
+            .authenticator
+            .authenticate_expiring(method, uri, headers)
+            .await
+            .map_err(|error| SyncHttpError::from_auth(error, instance))?;
+        Ok(ProfileAuthentication { identity, expires_at, native: None })
+    }
+}
+
+pub(super) async fn create<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let signer = state
+        .shared_vault_signer
+        .as_deref()
+        .ok_or_else(|| problem(StoreError::NotFound, &instance))?;
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    no_query(&uri, &instance)?;
+    let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
+    if content_types.next().is_none_or(|value| value.as_bytes() != b"application/cbor")
+        || content_types.next().is_some()
+    {
+        return Err(SyncHttpError::invalid(
+            &instance,
+            "Shared vault creation requires one application/cbor Content-Type.",
+        ));
+    }
+    let bytes = to_bytes(body, MAX_SYNC_VAULT_CREATE_BODY_BYTES).await.map_err(|_| {
+        SyncHttpError::too_large(&instance, "Shared vault creation body exceeds its limit.")
+    })?;
+    let request = SyncCreateVaultRequest::from_cbor(&bytes).map_err(|_| {
+        SyncHttpError::invalid(&instance, "Shared vault creation requires a canonical request.")
+    })?;
+    let response = state
+        .store
+        .create_organization_shared_vault(&device, expires_at, &request, signer)
+        .await
+        .map_err(|error| match error {
+            SharedVaultCreateError::Organization(error) => problem(error, &instance),
+            SharedVaultCreateError::QuotaExceeded => SyncHttpError::from_store(
+                storage::SyncStoreError::QuotaExceeded("shared vaults per account"),
+                &instance,
+            ),
+        })?;
+    Ok(cbor_response(response.to_cbor().map_err(|_| {
+        SyncHttpError::from_store(storage::SyncStoreError::CommitOutcomeUnknown, &instance)
+    })?))
+}
+
+pub(super) async fn read_keys(
+    store: &SyncBackend,
+    device: &CurrentPrincipal,
+    expires_at: u64,
+    vault: Uuid,
+    instance: &str,
+) -> SyncResult<Option<Response>> {
+    let delivery = match store.read_organization_shared_vault_keys(device, expires_at, vault).await
+    {
+        Ok(delivery) => delivery,
+        Err(StoreError::NotFound) => return Ok(None),
+        Err(error) => return Err(problem(error, instance)),
+    };
+    let body = delivery.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(instance))?;
+    Ok(Some(cbor_response(body)))
+}
+
+fn no_query(uri: &Uri, instance: &str) -> SyncResult<()> {
+    if uri.query().is_some() {
+        return Err(SyncHttpError::invalid(
+            instance,
+            "Shared vault requests do not accept a query.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn require_bodyless(uri: &Uri, body: Body, instance: &str) -> SyncResult<()> {
+    no_query(uri, instance)?;
+    to_bytes(body, 0)
+        .await
+        .map_err(|_| SyncHttpError::invalid(instance, "Vault key reads do not accept a body."))?;
+    Ok(())
+}
+
+pub(super) fn problem(error: StoreError, instance: &str) -> Box<SyncHttpError> {
+    match error {
+        StoreError::NotFound => {
+            SyncHttpError::from_store(storage::SyncStoreError::VaultNotFound, instance)
+        }
+        StoreError::CommitOutcomeUnknown => {
+            SyncHttpError::from_store(storage::SyncStoreError::CommitOutcomeUnknown, instance)
+        }
+        StoreError::InvalidRequest => {
+            SyncHttpError::invalid(instance, "The Shared vault request is invalid.")
+        }
+        StoreError::AuthenticationRequired => SyncHttpError::known(
+            instance,
+            StatusCode::UNAUTHORIZED,
+            "auth.authentication_required",
+            "Authentication required",
+            "The request requires a current native Device. Authenticate again.",
+            false,
+            false,
+        ),
+        StoreError::PermissionDenied => SyncHttpError::known(
+            instance,
+            StatusCode::FORBIDDEN,
+            "policy.denied",
+            "Access denied",
+            "The current Device is not authorized for this Shared vault operation.",
+            false,
+            false,
+        ),
+        StoreError::Conflict => SyncHttpError::known(
+            instance,
+            StatusCode::CONFLICT,
+            "sync.conflict",
+            "Shared vault request conflicts",
+            "No data changed. Review the selected vault and Account key publication before trying again.",
+            false,
+            false,
+        ),
+        _ => SyncHttpError::from_store(storage::SyncStoreError::AuthorizationUnavailable, instance),
+    }
+}

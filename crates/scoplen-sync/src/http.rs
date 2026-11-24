@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::notify::NotificationHub;
 #[path = "notification.rs"]
 mod notification;
+mod shared_vault;
 
 #[cfg(test)]
 use {std::time::Duration, tokio::sync::broadcast};
@@ -23,11 +24,14 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use scoplen_api::{ErrorCode, ProblemDetails, sync as api};
 use scoplen_model::CURRENT_SCHEMA_VERSION;
-use scoplen_store::{PostgresStore, SqliteStore, account_keys as key_storage, sync as storage};
+use scoplen_store::{
+    PostgresStore, SqliteStore, account_keys as key_storage,
+    device_authentication::CurrentPrincipal, kms::LocalAuditSigner, sync as storage,
+};
 use uuid::{Uuid, Variant};
 
 /// Default request-body budget. Object writes use their explicit deployment limit;
@@ -170,16 +174,6 @@ impl ReadBodyLimits {
 /// The operation requested from the authenticator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyncOperation {
-    /// Create a shared vault owned by the authenticated account.
-    CreateVault,
-    /// Publish a new shared-vault key epoch.
-    PublishVaultEpoch,
-    /// Add a member to a shared vault.
-    AddVaultMember,
-    /// Remove a member from a shared vault.
-    RemoveVaultMember,
-    /// Retire a previously served shared-vault key epoch.
-    RetireVaultEpoch,
     /// Read the current change feed.
     Read,
     /// Read a full reconciliation snapshot.
@@ -323,6 +317,26 @@ pub trait SyncAuthenticator: Clone + Send + Sync + 'static {
         headers: &HeaderMap,
     ) -> Result<(AuthenticatedDevice, Option<u64>), AuthFailure> {
         self.authenticate(method, uri, headers).await.map(|identity| (identity, None))
+    }
+
+    /// Verify native credentials, exact route scope and proof, retaining the original Device.
+    ///
+    /// # Errors
+    /// A caller without a current scoped native Device cannot use the Shared vault candidate.
+    async fn authenticate_shared_vault(
+        &self,
+        _method: &Method,
+        _uri: &Uri,
+        _headers: &HeaderMap,
+    ) -> Result<(CurrentPrincipal, u64), AuthFailure> {
+        Err(AuthFailure::new(
+            StatusCode::FORBIDDEN,
+            "policy.denied",
+            "Policy denied",
+            "The request requires a current, scoped native Device.",
+            false,
+        )
+        .expect("static Shared vault authentication failure"))
     }
 
     /// Additional current tenant-owned descriptors; a bare Organization kind is insufficient.
@@ -603,55 +617,45 @@ impl SyncBackend {
         >
     );
     backend_async!(
-        create_shared_sync_vault(
-            vault_id: storage::VaultId,
-            account_id: key_storage::AccountId,
-            wrapped_vault_key: &[u8],
-        ) -> Result<(), storage::SyncStoreError>
+        create_organization_shared_vault(
+            device: &CurrentPrincipal,
+            expires_at: u64,
+            request: &api::SyncCreateVaultRequest,
+            signer: &LocalAuditSigner,
+        ) -> Result<
+            api::SyncCreateVaultResponse,
+            scoplen_store::organizations::shared_vault::SharedVaultCreateError,
+        >
     );
     backend_async!(
         sync_vault_kind(
-            vault_id: storage::VaultId,
+            vault: storage::VaultId,
         ) -> Result<storage::VaultKind, storage::SyncStoreError>
     );
     backend_async!(
-        get_shared_sync_vault_keys(
-            vault_id: storage::VaultId,
-            account_id: key_storage::AccountId,
-        )
-            -> Result<Vec<storage::SharedVaultKey>, storage::SyncStoreError>
+        list_organization_shared_vaults(
+            device: &CurrentPrincipal,
+            expires_at: u64,
+        ) -> Result<
+            Vec<api::SessionVault>,
+            scoplen_store::organizations::OrganizationStoreError,
+        >
+    );
+    backend_async!(
+        read_organization_shared_vault_keys(
+            device: &CurrentPrincipal,
+            expires_at: u64,
+            vault: Uuid,
+        ) -> Result<
+            api::SyncSharedVaultKeyDelivery,
+            scoplen_store::organizations::OrganizationStoreError,
+        >
     );
     backend_async!(
         get_personal_sync_vault_key(
             account_id: key_storage::AccountId,
         )
             -> Result<(storage::VaultId, Vec<u8>), storage::SyncStoreError>
-    );
-    backend_async!(
-        publish_shared_sync_vault_epoch(
-            vault_id: storage::VaultId,
-            epoch: u64,
-            wraps: &[storage::SharedVaultEpochWrap],
-        ) -> Result<(), storage::SyncStoreError>
-    );
-    backend_async!(
-        retire_shared_sync_vault_epoch(
-            vault_id: storage::VaultId,
-            epoch: u64,
-        ) -> Result<(), storage::SyncStoreError>
-    );
-    backend_async!(
-        add_shared_sync_vault_member(
-            vault_id: storage::VaultId,
-            account_id: key_storage::AccountId,
-            wraps: &[storage::SharedVaultKey],
-        ) -> Result<(), storage::SyncStoreError>
-    );
-    backend_async!(
-        remove_shared_sync_vault_member(
-            vault_id: storage::VaultId,
-            account_id: key_storage::AccountId,
-        ) -> Result<(), storage::SyncStoreError>
     );
     backend_async!(
         get_account_key_bundle(
@@ -703,10 +707,7 @@ impl SyncBackend {
     );
 }
 
-/// Build the K-4 router with an explicit authentication implementation.
-///
-/// The returned router is not mounted by the baseline server listener until identity V3 is
-/// available. Tests and a future identity service can mount it with their own authenticator.
+/// Build the supported K-4 router with an explicit authentication implementation.
 pub fn router<A: SyncAuthenticator>(store: impl Into<SyncBackend>, authenticator: A) -> Router {
     router_with_notifications(store, authenticator, NotificationHub::default())
 }
@@ -753,16 +754,39 @@ pub fn personal_router_with_notifications<A: SyncAuthenticator>(
     write_body_limits: WriteBodyLimits,
     read_body_limits: ReadBodyLimits,
 ) -> Router {
-    let state = SyncHttpState {
+    sync_router(SyncHttpState {
         store: store.into(),
-        session_vault_scope: storage::SessionVaultScope::Personal,
+        shared_vault_signer: None,
         authenticator,
         notifications,
         write_rate_limits,
         write_body_limits,
         read_body_limits,
-    };
-    Router::new()
+    })
+}
+
+/// Mount the D-171 candidate for Device creation, discovery and key retrieval.
+///
+/// The application listener may mount this profile only after the remaining Sharing
+/// authority, rotation and operational gates in the specification are satisfied.
+pub fn shared_vault_candidate_router<A: SyncAuthenticator>(
+    store: impl Into<SyncBackend>,
+    authenticator: A,
+    signer: LocalAuditSigner,
+) -> Router {
+    sync_router(SyncHttpState {
+        store: store.into(),
+        shared_vault_signer: Some(Arc::new(signer)),
+        authenticator,
+        notifications: NotificationHub::default(),
+        write_rate_limits: WriteRateLimits::default(),
+        write_body_limits: WriteBodyLimits::default(),
+        read_body_limits: ReadBodyLimits::default(),
+    })
+}
+
+fn sync_router<A: SyncAuthenticator>(state: SyncHttpState<A>) -> Router {
+    let mut router = Router::new()
         .route("/sync/v1/session", post(session::<A>))
         .route("/sync/v1/keys", get(keys_get::<A>).put(keys_put::<A>))
         .route("/sync/v1/notify", get(notification::notify::<A>).connect(notification::notify::<A>))
@@ -771,9 +795,11 @@ pub fn personal_router_with_notifications<A: SyncAuthenticator>(
         .route("/sync/v1/vaults/{vault}/snapshot", get(snapshot::<A>))
         .route("/sync/v1/vaults/{vault}/objects/{object}/versions", get(versions::<A>))
         .route("/sync/v1/vaults/{vault}/objects", post(objects::<A>))
-        .route("/sync/v1/vaults/{vault}/ack", post(ack::<A>))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
-        .with_state(state)
+        .route("/sync/v1/vaults/{vault}/ack", post(ack::<A>));
+    if state.shared_vault_signer.is_some() {
+        router = router.route("/sync/v1/vaults", post(shared_vault::create::<A>));
+    }
+    router.layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES)).with_state(state)
 }
 
 /// Build the sync router with a caller-owned local notification hub.
@@ -821,38 +847,20 @@ pub fn router_with_limits<A: SyncAuthenticator>(
     write_body_limits: WriteBodyLimits,
     read_body_limits: ReadBodyLimits,
 ) -> Router {
-    let state = SyncHttpState {
-        store: store.into(),
-        session_vault_scope: storage::SessionVaultScope::PersonalAndShared,
+    personal_router_with_notifications(
+        store,
         authenticator,
         notifications,
         write_rate_limits,
         write_body_limits,
         read_body_limits,
-    };
-    Router::new()
-        .route("/sync/v1/session", post(session::<A>))
-        .route("/sync/v1/keys", get(keys_get::<A>).put(keys_put::<A>))
-        .route("/sync/v1/notify", get(notification::notify::<A>).connect(notification::notify::<A>))
-        .route("/sync/v1/vaults", post(create_vault::<A>))
-        .route("/sync/v1/vaults/{vault}/keys", get(vault_keys::<A>))
-        .route("/sync/v1/vaults/{vault}/epochs", post(publish_vault_epoch::<A>))
-        .route("/sync/v1/vaults/{vault}/members", post(add_vault_member::<A>))
-        .route("/sync/v1/vaults/{vault}/members/{account}", delete(remove_vault_member::<A>))
-        .route("/sync/v1/vaults/{vault}/epochs/{epoch}/retire", post(retire_vault_epoch::<A>))
-        .route("/sync/v1/vaults/{vault}/changes", get(changes::<A>))
-        .route("/sync/v1/vaults/{vault}/snapshot", get(snapshot::<A>))
-        .route("/sync/v1/vaults/{vault}/objects/{object}/versions", get(versions::<A>))
-        .route("/sync/v1/vaults/{vault}/objects", post(objects::<A>))
-        .route("/sync/v1/vaults/{vault}/ack", post(ack::<A>))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
-        .with_state(state)
+    )
 }
 
 #[derive(Clone)]
 struct SyncHttpState<A> {
     store: SyncBackend,
-    session_vault_scope: storage::SessionVaultScope,
+    shared_vault_signer: Option<Arc<LocalAuditSigner>>,
     authenticator: A,
     notifications: NotificationHub,
     write_rate_limits: WriteRateLimits,
@@ -870,11 +878,10 @@ async fn session<A: SyncAuthenticator>(
 ) -> SyncResult<Response> {
     let instance = request_id(&headers);
     require_cbor(&headers, &instance)?;
-    let (identity, expires_at) = state
-        .authenticator
-        .authenticate_expiring(&method, &uri, &headers)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    let authentication =
+        shared_vault::authenticate_profile(&state, &method, &uri, &headers, &instance).await?;
+    let identity = authentication.identity;
+    let expires_at = authentication.expires_at;
     let body = to_bytes(body, MAX_SESSION_REQUEST_BYTES)
         .await
         .map_err(|_| SyncHttpError::too_large(&instance, "sync session request is too large"))?;
@@ -924,18 +931,13 @@ async fn session<A: SyncAuthenticator>(
         .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
     let mut vaults: Vec<_> = state
         .store
-        .list_sync_session_vaults(account_id, state.session_vault_scope)
+        .list_sync_session_vaults(account_id, storage::SessionVaultScope::Personal)
         .await
         .map_err(|error| SyncHttpError::from_store(error, &instance))?
         .into_iter()
-        .filter(|vault| vault.kind != storage::VaultKind::Organization)
         .map(|vault| api::SessionVault {
             id: Uuid::from_bytes(vault.vault_id),
-            kind: match vault.kind {
-                storage::VaultKind::Personal => api::VaultKind::Personal,
-                storage::VaultKind::Shared => api::VaultKind::Shared,
-                storage::VaultKind::Organization => api::VaultKind::Organization,
-            },
+            kind: api::VaultKind::Personal,
             seq: vault.sequence,
             key_epoch: vault.key_epoch,
             rotation_pending: vault.rotation_pending,
@@ -949,6 +951,15 @@ async fn session<A: SyncAuthenticator>(
             .await
             .map_err(|error| SyncHttpError::from_auth(error, &instance))?,
     );
+    if let Some((device, expires_at)) = authentication.native {
+        vaults.extend(
+            state
+                .store
+                .list_organization_shared_vaults(&device, expires_at)
+                .await
+                .map_err(|error| shared_vault::problem(error, &instance))?,
+        );
+    }
     let cardinality_limits = state.store.sync_cardinality_limits();
     let response = api::SyncSessionResponse {
         server_version: server_version.to_string(),
@@ -981,304 +992,57 @@ fn notification_authentication_required() -> AuthFailure {
     .expect("static notification authentication failure is valid")
 }
 
-async fn create_vault<A: SyncAuthenticator>(
-    State(state): State<SyncHttpState<A>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Body,
-) -> SyncResult<Response> {
-    let instance = request_id(&headers);
-    require_cbor(&headers, &instance)?;
-    let identity = state
-        .authenticator
-        .authenticate(&method, &uri, &headers)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
-    let body = to_bytes(body, api::MAX_SYNC_VAULT_CREATE_BODY_BYTES).await.map_err(|_| {
-        SyncHttpError::too_large(&instance, "shared-vault creation body is too large")
-    })?;
-    let request = api::SyncCreateVaultRequest::from_cbor(&body).map_err(|error| {
-        SyncHttpError::invalid(&instance, format!("invalid shared-vault creation request: {error}"))
-    })?;
-    let vault = request.vault_id.into_bytes();
-    state
-        .authenticator
-        .authorize(identity, vault, SyncOperation::CreateVault)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
-    let account_id = state
-        .authenticator
-        .account_id(identity)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
-    state
-        .store
-        .create_shared_sync_vault(vault, account_id, &request.wrapped_vault_key)
-        .await
-        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
-    let response = api::SyncCreateVaultResponse {
-        vault: api::SessionVault {
-            id: request.vault_id,
-            kind: api::VaultKind::Shared,
-            seq: 0,
-            key_epoch: 1,
-            rotation_pending: false,
-            organization: None,
-        },
-    };
-    Ok(cbor_response(response.to_cbor().map_err(|error| {
-        SyncHttpError::invalid(
-            &instance,
-            format!("could not encode shared-vault response: {error}"),
-        )
-    })?))
-}
-
 async fn vault_keys<A: SyncAuthenticator>(
     State(state): State<SyncHttpState<A>>,
     Path(vault): Path<String>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    body: Body,
 ) -> SyncResult<Response> {
     let instance = request_id(&headers);
     let vault = parse_uuid(&vault, "vault", &instance)?;
-    let identity =
-        authorize(&state, &method, &uri, &headers, vault, SyncOperation::Read, &instance).await?;
+    let authentication =
+        shared_vault::authenticate_profile(&state, &method, &uri, &headers, &instance).await?;
+    if let Some((device, expires_at)) = authentication.native.as_ref() {
+        shared_vault::require_bodyless(&uri, body, &instance).await?;
+        if let Some(delivery) = shared_vault::read_keys(
+            &state.store,
+            device,
+            *expires_at,
+            Uuid::from_bytes(vault),
+            &instance,
+        )
+        .await?
+        {
+            return Ok(delivery);
+        }
+    }
+    let identity = authentication.identity;
+    state
+        .authenticator
+        .authorize_expiring(identity, authentication.expires_at, vault, SyncOperation::Read)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
     let account_id = state
         .authenticator
         .account_id(identity)
         .await
         .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
-    let keys = match state
+    let (owned_vault, wrapped_vault_key) = state
         .store
-        .sync_vault_kind(vault)
+        .get_personal_sync_vault_key(account_id)
         .await
-        .map_err(|error| SyncHttpError::from_store(error, &instance))?
-    {
-        storage::VaultKind::Shared => state
-            .store
-            .get_shared_sync_vault_keys(vault, account_id)
-            .await
-            .map_err(|error| SyncHttpError::from_store(error, &instance))?,
-        storage::VaultKind::Personal => {
-            let (owned_vault, wrapped_vault_key) = state
-                .store
-                .get_personal_sync_vault_key(account_id)
-                .await
-                .map_err(|error| SyncHttpError::from_store(error, &instance))?;
-            if owned_vault != vault {
-                return Err(SyncHttpError::from_store(
-                    storage::SyncStoreError::VaultNotFound,
-                    &instance,
-                ));
-            }
-            vec![storage::SharedVaultKey { epoch: 1, wrapped_vault_key }]
-        }
-        storage::VaultKind::Organization => {
-            return Err(SyncHttpError::from_store(
-                storage::SyncStoreError::VaultNotFound,
-                &instance,
-            ));
-        }
-    };
+        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
+    if owned_vault != vault {
+        return Err(SyncHttpError::from_store(storage::SyncStoreError::VaultNotFound, &instance));
+    }
     let response = api::SyncVaultKeysResponse {
-        keys: keys
-            .into_iter()
-            .map(|key| api::SyncVaultKey {
-                epoch: key.epoch,
-                wrapped_vault_key: key.wrapped_vault_key,
-            })
-            .collect(),
+        keys: vec![api::SyncVaultKey { epoch: 1, wrapped_vault_key }],
     };
     Ok(cbor_response(
         response.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
     ))
-}
-
-async fn publish_vault_epoch<A: SyncAuthenticator>(
-    State(state): State<SyncHttpState<A>>,
-    Path(vault): Path<String>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Body,
-) -> SyncResult<Response> {
-    let instance = request_id(&headers);
-    require_cbor(&headers, &instance)?;
-    let vault = parse_uuid(&vault, "vault", &instance)?;
-    let _identity = authorize(
-        &state,
-        &method,
-        &uri,
-        &headers,
-        vault,
-        SyncOperation::PublishVaultEpoch,
-        &instance,
-    )
-    .await?;
-    let body = to_bytes(body, api::MAX_SYNC_VAULT_EPOCH_BODY_BYTES).await.map_err(|_| {
-        SyncHttpError::too_large(&instance, "shared-vault epoch body exceeds 4 MiB")
-    })?;
-    let request = api::SyncPublishVaultEpochRequest::from_cbor(&body).map_err(|error| {
-        SyncHttpError::invalid(&instance, format!("invalid shared-vault epoch request: {error}"))
-    })?;
-    let wraps = request
-        .wrapped_keys
-        .iter()
-        .map(|wrap| storage::SharedVaultEpochWrap {
-            account_id: wrap.account_id.into_bytes(),
-            wrapped_vault_key: wrap.wrapped_vault_key.clone(),
-        })
-        .collect::<Vec<_>>();
-    state
-        .store
-        .publish_shared_sync_vault_epoch(vault, request.epoch, &wraps)
-        .await
-        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
-    let response = api::SyncPublishVaultEpochResponse { epoch: request.epoch };
-    Ok(cbor_response(response.to_cbor().map_err(|error| {
-        SyncHttpError::invalid(
-            &instance,
-            format!("could not encode shared-vault epoch response: {error}"),
-        )
-    })?))
-}
-
-async fn retire_vault_epoch<A: SyncAuthenticator>(
-    State(state): State<SyncHttpState<A>>,
-    Path((vault, epoch)): Path<(String, String)>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Body,
-) -> SyncResult<Response> {
-    let instance = request_id(&headers);
-    let vault = parse_uuid(&vault, "vault", &instance)?;
-    let epoch = parse_epoch(&epoch, &instance)?;
-    let _identity = authorize(
-        &state,
-        &method,
-        &uri,
-        &headers,
-        vault,
-        SyncOperation::RetireVaultEpoch,
-        &instance,
-    )
-    .await?;
-    to_bytes(body, 0).await.map_err(|_| {
-        SyncHttpError::invalid(
-            &instance,
-            "shared-vault epoch retirement does not accept a request body",
-        )
-    })?;
-    state
-        .store
-        .retire_shared_sync_vault_epoch(vault, epoch)
-        .await
-        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
-    let response = api::SyncRetireVaultEpochResponse { epoch };
-    Ok(cbor_response(response.to_cbor().map_err(|error| {
-        SyncHttpError::invalid(
-            &instance,
-            format!("could not encode shared-vault epoch retirement response: {error}"),
-        )
-    })?))
-}
-
-async fn add_vault_member<A: SyncAuthenticator>(
-    State(state): State<SyncHttpState<A>>,
-    Path(vault): Path<String>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Body,
-) -> SyncResult<Response> {
-    let instance = request_id(&headers);
-    require_cbor(&headers, &instance)?;
-    let vault = parse_uuid(&vault, "vault", &instance)?;
-    let _identity =
-        authorize(&state, &method, &uri, &headers, vault, SyncOperation::AddVaultMember, &instance)
-            .await?;
-    let body = to_bytes(body, api::MAX_SYNC_VAULT_MEMBER_BODY_BYTES).await.map_err(|_| {
-        SyncHttpError::too_large(&instance, "shared-vault member body exceeds 4 MiB")
-    })?;
-    let request = api::SyncAddVaultMemberRequest::from_cbor(&body).map_err(|error| {
-        SyncHttpError::invalid(&instance, format!("invalid shared-vault member request: {error}"))
-    })?;
-    let wraps = request
-        .wrapped_keys
-        .iter()
-        .map(|key| storage::SharedVaultKey {
-            epoch: key.epoch,
-            wrapped_vault_key: key.wrapped_vault_key.clone(),
-        })
-        .collect::<Vec<_>>();
-    state
-        .store
-        .add_shared_sync_vault_member(vault, request.account_id.into_bytes(), &wraps)
-        .await
-        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
-    let response = api::SyncAddVaultMemberResponse { account_id: request.account_id };
-    Ok(cbor_response(response.to_cbor().map_err(|error| {
-        SyncHttpError::invalid(
-            &instance,
-            format!("could not encode shared-vault member response: {error}"),
-        )
-    })?))
-}
-
-async fn remove_vault_member<A: SyncAuthenticator>(
-    State(state): State<SyncHttpState<A>>,
-    Path((vault, account)): Path<(String, String)>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Body,
-) -> SyncResult<Response> {
-    let instance = request_id(&headers);
-    let vault = parse_uuid(&vault, "vault", &instance)?;
-    let account_id = parse_uuid(&account, "account", &instance)?;
-    let _identity = authorize(
-        &state,
-        &method,
-        &uri,
-        &headers,
-        vault,
-        SyncOperation::RemoveVaultMember,
-        &instance,
-    )
-    .await?;
-    to_bytes(body, 0).await.map_err(|_| {
-        SyncHttpError::invalid(
-            &instance,
-            "shared-vault member removal does not accept a request body",
-        )
-    })?;
-    state
-        .store
-        .remove_shared_sync_vault_member(vault, account_id)
-        .await
-        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
-    let response = api::SyncRemoveVaultMemberResponse {
-        account_id: Uuid::from_bytes(account_id),
-        rotation_pending: true,
-    };
-    let response_body = response.to_cbor().map_err(|error| {
-        SyncHttpError::invalid(
-            &instance,
-            format!("could not encode shared-vault member removal response: {error}"),
-        )
-    })?;
-    publish_vault_notification(
-        &state,
-        vault,
-        &api::SyncNotification::RotationPending { vault: Uuid::from_bytes(vault) },
-        "rotation_pending",
-    )
-    .await;
-    Ok(cbor_response(response_body))
 }
 
 async fn keys_get<A: SyncAuthenticator>(
@@ -1761,15 +1525,6 @@ fn parse_uuid(value: &str, field: &str, instance: &str) -> SyncResult<storage::V
         ));
     }
     Ok(*id.as_bytes())
-}
-
-fn parse_epoch(value: &str, instance: &str) -> SyncResult<u64> {
-    if value.is_empty() || value == "0" || (value.starts_with('0') && value.len() > 1) {
-        return Err(SyncHttpError::invalid(instance, "epoch must be a canonical positive integer"));
-    }
-    value
-        .parse::<u64>()
-        .map_err(|_| SyncHttpError::invalid(instance, "epoch must be a canonical positive integer"))
 }
 
 fn require_cbor(headers: &HeaderMap, instance: &str) -> SyncResult<()> {
@@ -2645,33 +2400,6 @@ mod tests {
         Uuid::from_bytes(id).to_string()
     }
 
-    fn max_deliverable_vault_wrap_bytes(keys: &[storage::SharedVaultKey], epoch: u64) -> usize {
-        let mut smallest = 1;
-        let mut largest = api::MAX_SYNC_VAULT_KEY_BYTES;
-        while smallest < largest {
-            let candidate_len = (smallest + largest).div_ceil(2);
-            let candidate = api::SyncVaultKeysResponse {
-                keys: keys
-                    .iter()
-                    .map(|key| api::SyncVaultKey {
-                        epoch: key.epoch,
-                        wrapped_vault_key: key.wrapped_vault_key.clone(),
-                    })
-                    .chain(std::iter::once(api::SyncVaultKey {
-                        epoch,
-                        wrapped_vault_key: vec![2; candidate_len],
-                    }))
-                    .collect(),
-            };
-            if candidate.to_cbor().is_ok() {
-                smallest = candidate_len;
-            } else {
-                largest = candidate_len - 1;
-            }
-        }
-        smallest
-    }
-
     fn request_headers(builder: axum::http::request::Builder) -> axum::http::request::Builder {
         builder.header(AUTHORIZATION, "DPoP test-token").header("dpop", "test-proof")
     }
@@ -2953,56 +2681,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn key_and_membership_requests_bound_bodies_before_decoding() {
+    async fn account_key_update_bounds_body_before_decoding() {
         let (store, _, device) = test_store().await;
-        let vault = Uuid::now_v7().into_bytes();
         let account = TestAuthenticator::account_id();
-        store.create_shared_sync_vault(vault, account, &[1]).await.expect("shared vault");
         let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let routes = [
-            (Method::PUT, String::from("/sync/v1/keys"), api::MAX_SYNC_KEY_BODY_BYTES),
-            (
-                Method::POST,
-                format!("/sync/v1/vaults/{}/epochs", path(vault)),
-                api::MAX_SYNC_VAULT_EPOCH_BODY_BYTES,
-            ),
-            (
-                Method::POST,
-                format!("/sync/v1/vaults/{}/members", path(vault)),
-                api::MAX_SYNC_VAULT_MEMBER_BODY_BYTES,
-            ),
-        ];
-        for (method, uri, limit) in routes {
-            for (size, expected_status) in
-                [(limit, StatusCode::BAD_REQUEST), (limit + 1, StatusCode::PAYLOAD_TOO_LARGE)]
-            {
-                let request = request_headers(
-                    Request::builder()
-                        .method(method.clone())
-                        .uri(&uri)
-                        .header(header::CONTENT_TYPE, "application/cbor"),
-                )
-                .body(Body::from(vec![0xff; size]))
-                .expect("bounded request");
-                let response = app.clone().oneshot(request).await.expect("bounded response");
-                assert_eq!(response.status(), expected_status, "{method} {uri} at {size} bytes");
-                assert_eq!(
-                    response.headers().get(header::CONTENT_TYPE).unwrap(),
-                    "application/problem+cbor"
-                );
-                let body =
-                    to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("problem body");
-                let problem = ProblemDetails::from_cbor(&body).expect("problem cbor");
-                assert_eq!(problem.code.as_str(), "sync.invalid_request");
-                assert!(!problem.changed);
-                assert!(!problem.retryable);
-            }
+        let limit = api::MAX_SYNC_KEY_BODY_BYTES;
+        for (size, expected_status) in
+            [(limit, StatusCode::BAD_REQUEST), (limit + 1, StatusCode::PAYLOAD_TOO_LARGE)]
+        {
+            let request = request_headers(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sync/v1/keys")
+                    .header(header::CONTENT_TYPE, "application/cbor"),
+            )
+            .body(Body::from(vec![0xff; size]))
+            .expect("bounded request");
+            let response = app.clone().oneshot(request).await.expect("bounded response");
+            assert_eq!(response.status(), expected_status, "PUT /sync/v1/keys at {size} bytes");
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "application/problem+cbor"
+            );
+            let body =
+                to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("problem body");
+            let problem = ProblemDetails::from_cbor(&body).expect("problem cbor");
+            assert_eq!(problem.code.as_str(), "sync.invalid_request");
+            assert!(!problem.changed);
+            assert!(!problem.retryable);
         }
         assert!(store.get_account_key_bundle(account, device).await.is_err());
-        assert_eq!(
-            store.get_shared_sync_vault_keys(vault, account).await.expect("owner keys").len(),
-            1
-        );
     }
 
     #[tokio::test]
@@ -3150,86 +2858,6 @@ mod tests {
         assert_eq!(session.vaults[0].key_epoch, 1);
         assert!(!session.vaults[0].rotation_pending);
         assert_eq!(session.vaults[0].organization, None);
-    }
-
-    #[tokio::test]
-    async fn session_reports_shared_vault_rotation_to_current_members() {
-        let (store, _personal, device) = test_store().await;
-        let admin = TestAuthenticator::account_id();
-        let vault = Uuid::now_v7();
-        let removed = Uuid::now_v7();
-        store
-            .create_shared_sync_vault(vault.into_bytes(), admin, &[1])
-            .await
-            .expect("create shared vault");
-        store
-            .add_shared_sync_vault_member(
-                vault.into_bytes(),
-                removed.into_bytes(),
-                &[storage::SharedVaultKey { epoch: 1, wrapped_vault_key: vec![2] }],
-            )
-            .await
-            .expect("add member");
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let body = api::SyncSessionRequest {
-            client_version: env!("CARGO_PKG_VERSION").into(),
-            model_version: CURRENT_SCHEMA_VERSION,
-            device_id: Uuid::from_bytes(device),
-        }
-        .to_cbor()
-        .expect("session body");
-        let request = || {
-            request_headers(
-                Request::builder()
-                    .method("POST")
-                    .uri("/sync/v1/session")
-                    .header(header::CONTENT_TYPE, "application/cbor"),
-            )
-            .body(Body::from(body.clone()))
-            .expect("session request")
-        };
-        let response = app.clone().oneshot(request()).await.expect("session response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("session bytes");
-        let session = api::SyncSessionResponse::from_cbor(&bytes).expect("session cbor");
-        assert_eq!(session.server_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(session.max_model_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(session.limits.max_objects_per_vault, storage::MAX_OBJECTS_PER_VAULT);
-        assert_eq!(
-            session.limits.max_shared_vaults_per_account,
-            storage::MAX_SHARED_VAULTS_PER_ACCOUNT
-        );
-        assert_eq!(
-            session.limits.max_members_per_shared_vault,
-            storage::MAX_MEMBERS_PER_SHARED_VAULT
-        );
-        assert_eq!(session.vaults.len(), 1);
-        assert_eq!(session.vaults[0].id, vault);
-        assert_eq!(session.vaults[0].kind, api::VaultKind::Shared);
-        assert!(!session.vaults[0].rotation_pending);
-        assert_eq!(session.vaults[0].organization, None);
-
-        store
-            .remove_shared_sync_vault_member(vault.into_bytes(), removed.into_bytes())
-            .await
-            .expect("remove member");
-        let response = app.clone().oneshot(request()).await.expect("pending session");
-        let bytes = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("pending bytes");
-        let session = api::SyncSessionResponse::from_cbor(&bytes).expect("pending cbor");
-        assert!(session.vaults[0].rotation_pending);
-        store
-            .publish_shared_sync_vault_epoch(
-                vault.into_bytes(),
-                2,
-                &[storage::SharedVaultEpochWrap { account_id: admin, wrapped_vault_key: vec![3] }],
-            )
-            .await
-            .expect("rotate epoch");
-        let response = app.oneshot(request()).await.expect("rotated session");
-        let bytes = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("rotated bytes");
-        let session = api::SyncSessionResponse::from_cbor(&bytes).expect("rotated cbor");
-        assert_eq!(session.vaults[0].key_epoch, 2);
-        assert!(!session.vaults[0].rotation_pending);
     }
 
     #[tokio::test]
@@ -3501,822 +3129,6 @@ mod tests {
             store.get_personal_sync_vault_key(owner).await.expect("owner key remains").1,
             vec![7, 8, 9]
         );
-    }
-
-    #[tokio::test]
-    async fn shared_vault_creation_round_trips_and_rejects_duplicates() {
-        let (store, _vault, device) = test_store().await;
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let vault = Uuid::now_v7();
-        let body =
-            api::SyncCreateVaultRequest { vault_id: vault, wrapped_vault_key: vec![1, 2, 3] }
-                .to_cbor()
-                .expect("create request");
-        let make_request = || {
-            request_headers(
-                Request::builder()
-                    .method("POST")
-                    .uri("/sync/v1/vaults")
-                    .header(header::CONTENT_TYPE, "application/cbor"),
-            )
-            .body(Body::from(body.clone()))
-            .expect("create request builder")
-        };
-
-        let response = app.clone().oneshot(make_request()).await.expect("create response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("create response body");
-        let created =
-            api::SyncCreateVaultResponse::from_cbor(&response_body).expect("create response cbor");
-        assert_eq!(created.vault.id, vault);
-        assert_eq!(created.vault.kind, api::VaultKind::Shared);
-        assert_eq!(created.vault.seq, 0);
-        assert_eq!(created.vault.key_epoch, 1);
-        assert!(!created.vault.rotation_pending);
-
-        let response = app
-            .clone()
-            .oneshot(
-                request_headers(
-                    Request::builder()
-                        .uri(format!("/sync/v1/vaults/{}/keys", path(vault.into_bytes()))),
-                )
-                .body(Body::empty())
-                .expect("keys request"),
-            )
-            .await
-            .expect("keys response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("keys response body");
-        let keys =
-            api::SyncVaultKeysResponse::from_cbor(&response_body).expect("keys response cbor");
-        assert_eq!(keys.keys.len(), 1);
-        assert_eq!(keys.keys[0].epoch, 1);
-        assert_eq!(keys.keys[0].wrapped_vault_key, vec![1, 2, 3]);
-
-        let epoch_body = api::SyncPublishVaultEpochRequest {
-            epoch: 2,
-            wrapped_keys: vec![api::SyncVaultEpochWrap {
-                account_id: Uuid::from_bytes(TestAuthenticator::account_id()),
-                wrapped_vault_key: vec![4, 5, 6],
-            }],
-        }
-        .to_cbor()
-        .expect("epoch request");
-        let epoch_request = || {
-            request_headers(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/sync/v1/vaults/{}/epochs", path(vault.into_bytes())))
-                    .header(header::CONTENT_TYPE, "application/cbor"),
-            )
-            .body(Body::from(epoch_body.clone()))
-            .expect("epoch request builder")
-        };
-        let response = app.clone().oneshot(epoch_request()).await.expect("epoch response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("epoch response body");
-        assert_eq!(
-            api::SyncPublishVaultEpochResponse::from_cbor(&response_body)
-                .expect("epoch response cbor")
-                .epoch,
-            2
-        );
-        let response = app.clone().oneshot(epoch_request()).await.expect("epoch conflict");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("epoch conflict body");
-        assert_eq!(
-            ProblemDetails::from_cbor(&response_body)
-                .expect("epoch conflict problem")
-                .code
-                .as_str(),
-            "sync.conflict"
-        );
-
-        let response = app.clone().oneshot(make_request()).await.expect("duplicate response");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("duplicate body");
-        let problem = ProblemDetails::from_cbor(&response_body).expect("duplicate problem");
-        assert_eq!(problem.code.as_str(), "sync.conflict");
-        assert!(!problem.changed);
-        assert!(!problem.retryable);
-    }
-
-    #[tokio::test]
-    async fn shared_vault_creation_bounds_body_before_decoding_or_storage() {
-        let (store, _vault, device) = test_store().await;
-        let account = TestAuthenticator::account_id();
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let request = |body| {
-            request_headers(
-                Request::builder()
-                    .method("POST")
-                    .uri("/sync/v1/vaults")
-                    .header(header::CONTENT_TYPE, "application/cbor"),
-            )
-            .body(Body::from(body))
-            .expect("vault creation request")
-        };
-
-        for (size, status) in [
-            (api::MAX_SYNC_VAULT_CREATE_BODY_BYTES, StatusCode::BAD_REQUEST),
-            (api::MAX_SYNC_VAULT_CREATE_BODY_BYTES + 1, StatusCode::PAYLOAD_TOO_LARGE),
-            (MAX_REQUEST_BYTES + 1, StatusCode::PAYLOAD_TOO_LARGE),
-        ] {
-            let response =
-                app.clone().oneshot(request(vec![0xff; size])).await.expect("bounded response");
-            assert_eq!(response.status(), status, "body size {size}");
-            assert_eq!(
-                response.headers().get(header::CONTENT_TYPE).unwrap(),
-                "application/problem+cbor"
-            );
-            let body = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("problem");
-            let problem = ProblemDetails::from_cbor(&body).expect("CBOR problem");
-            assert_eq!(problem.code.as_str(), "sync.invalid_request");
-            assert!(!problem.changed);
-            assert!(!problem.retryable);
-            assert_eq!(
-                store.list_sync_vaults_for_account(account).await.expect("vault list").len(),
-                0
-            );
-        }
-
-        let vault = Uuid::now_v7();
-        let valid = api::SyncCreateVaultRequest {
-            vault_id: vault,
-            wrapped_vault_key: vec![1; api::MAX_SYNC_VAULT_KEY_BYTES],
-        }
-        .to_cbor()
-        .expect("maximum valid wrap");
-        assert!(valid.len() <= api::MAX_SYNC_VAULT_CREATE_BODY_BYTES);
-        let response = app.oneshot(request(valid)).await.expect("maximum valid response");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            store
-                .get_shared_sync_vault_keys(vault.into_bytes(), account)
-                .await
-                .expect("vault keys")[0]
-                .wrapped_vault_key
-                .len(),
-            api::MAX_SYNC_VAULT_KEY_BYTES
-        );
-    }
-
-    #[tokio::test]
-    async fn shared_vault_quota_returns_non_retryable_problem_without_creating_vault() {
-        let (store, _vault, device) = test_store().await;
-        for _ in 0..storage::MAX_SHARED_VAULTS_PER_ACCOUNT {
-            store
-                .create_shared_sync_vault(
-                    Uuid::now_v7().into_bytes(),
-                    TestAuthenticator::account_id(),
-                    &[1],
-                )
-                .await
-                .expect("seed account vault quota");
-        }
-        let rejected = Uuid::now_v7();
-        let body = api::SyncCreateVaultRequest { vault_id: rejected, wrapped_vault_key: vec![2] }
-            .to_cbor()
-            .expect("create request");
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let response = app
-            .oneshot(
-                request_headers(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/sync/v1/vaults")
-                        .header(header::CONTENT_TYPE, "application/cbor"),
-                )
-                .body(Body::from(body))
-                .expect("create request builder"),
-            )
-            .await
-            .expect("quota response");
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let bytes = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("quota body");
-        let problem = ProblemDetails::from_cbor(&bytes).expect("quota problem");
-        assert_eq!(problem.code.as_str(), "sync.quota_exceeded");
-        assert!(!problem.changed);
-        assert!(!problem.retryable);
-        assert!(matches!(
-            store.sync_vault_kind(rejected.into_bytes()).await,
-            Err(storage::SyncStoreError::VaultNotFound)
-        ));
-    }
-
-    #[tokio::test]
-    async fn shared_vault_epoch_retirement_routes_success_and_conflicts() {
-        let (store, _personal_vault, device) = test_store().await;
-        let vault = Uuid::now_v7();
-        let account = TestAuthenticator::account_id();
-        store
-            .create_shared_sync_vault(vault.into_bytes(), account, &[1])
-            .await
-            .expect("create shared vault");
-        store
-            .publish_shared_sync_vault_epoch(
-                vault.into_bytes(),
-                2,
-                &[storage::SharedVaultEpochWrap {
-                    account_id: account,
-                    wrapped_vault_key: vec![2],
-                }],
-            )
-            .await
-            .expect("publish epoch two");
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let request =
-            |epoch: &str, body: Body| {
-                request_headers(Request::builder().method("POST").uri(format!(
-                    "/sync/v1/vaults/{}/epochs/{epoch}/retire",
-                    path(vault.into_bytes())
-                )))
-                .body(body)
-                .expect("retirement request")
-            };
-
-        let response =
-            app.clone().oneshot(request("01", Body::empty())).await.expect("invalid epoch");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let response =
-            app.clone().oneshot(request("3", Body::empty())).await.expect("unknown epoch");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let response =
-            app.clone().oneshot(request("2", Body::empty())).await.expect("newest epoch");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-
-        let response =
-            app.clone().oneshot(request("1", Body::empty())).await.expect("retire epoch");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("retire response body");
-        assert_eq!(
-            api::SyncRetireVaultEpochResponse::from_cbor(&response_body)
-                .expect("retire response cbor")
-                .epoch,
-            1
-        );
-        let response =
-            app.clone().oneshot(request("1", Body::empty())).await.expect("repeat retire");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response =
-            app.oneshot(request("1", Body::from(vec![1]))).await.expect("body rejection");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let keys =
-            store.get_shared_sync_vault_keys(vault.into_bytes(), account).await.expect("keys");
-        assert_eq!(keys, vec![storage::SharedVaultKey { epoch: 2, wrapped_vault_key: vec![2] }]);
-    }
-
-    #[tokio::test]
-    async fn shared_vault_epoch_admission_keeps_key_responses_encodable() {
-        let (store, _personal_vault, device) = test_store().await;
-        let vault = Uuid::now_v7();
-        let admin = TestAuthenticator::account_id();
-        let maximum_wrap = vec![1; api::MAX_SYNC_VAULT_KEY_BYTES];
-        store
-            .create_shared_sync_vault(vault.into_bytes(), admin, &maximum_wrap)
-            .await
-            .expect("create shared vault");
-        for epoch in 2..api::MAX_SYNC_VAULT_KEY_EPOCHS as u64 {
-            store
-                .publish_shared_sync_vault_epoch(
-                    vault.into_bytes(),
-                    epoch,
-                    &[storage::SharedVaultEpochWrap {
-                        account_id: admin,
-                        wrapped_vault_key: maximum_wrap.clone(),
-                    }],
-                )
-                .await
-                .expect("seed deliverable epochs");
-        }
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let publish = |epoch, wrapped_vault_key| {
-            let body = api::SyncPublishVaultEpochRequest {
-                epoch,
-                wrapped_keys: vec![api::SyncVaultEpochWrap {
-                    account_id: Uuid::from_bytes(admin),
-                    wrapped_vault_key,
-                }],
-            }
-            .to_cbor()
-            .expect("epoch request body");
-            request_headers(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/sync/v1/vaults/{}/epochs", path(vault.into_bytes())))
-                    .header(header::CONTENT_TYPE, "application/cbor"),
-            )
-            .body(Body::from(body))
-            .expect("epoch request")
-        };
-        let final_epoch = api::MAX_SYNC_VAULT_KEY_EPOCHS as u64;
-        let response = app
-            .clone()
-            .oneshot(publish(final_epoch, maximum_wrap))
-            .await
-            .expect("oversized response rejection");
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let body = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("problem body");
-        let problem = ProblemDetails::from_cbor(&body).expect("quota problem");
-        assert_eq!(problem.code.as_str(), "sync.quota_exceeded");
-        assert!(!problem.changed && !problem.retryable);
-
-        let current_keys = store
-            .get_shared_sync_vault_keys(vault.into_bytes(), admin)
-            .await
-            .expect("unchanged keys");
-        let maximum_deliverable = max_deliverable_vault_wrap_bytes(&current_keys, final_epoch);
-        assert!(maximum_deliverable < api::MAX_SYNC_VAULT_KEY_BYTES);
-        let response = app
-            .clone()
-            .oneshot(publish(final_epoch, vec![2; maximum_deliverable + 1]))
-            .await
-            .expect("one-byte-over-limit rejection");
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let response = app
-            .clone()
-            .oneshot(publish(final_epoch, vec![2; maximum_deliverable]))
-            .await
-            .expect("exact-boundary wrap response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response = app
-            .clone()
-            .oneshot(publish(final_epoch + 1, vec![3]))
-            .await
-            .expect("epoch-count rejection");
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let body = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("problem body");
-        let problem = ProblemDetails::from_cbor(&body).expect("quota problem");
-        assert_eq!(problem.code.as_str(), "sync.quota_exceeded");
-        assert!(!problem.changed && !problem.retryable);
-
-        let response = app
-            .oneshot(
-                request_headers(
-                    Request::builder()
-                        .uri(format!("/sync/v1/vaults/{}/keys", path(vault.into_bytes()))),
-                )
-                .body(Body::empty())
-                .expect("keys request"),
-            )
-            .await
-            .expect("keys response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), api::MAX_SYNC_VAULT_KEYS_BODY_BYTES)
-            .await
-            .expect("bounded keys response");
-        assert_eq!(body.len(), api::MAX_SYNC_VAULT_KEYS_BODY_BYTES);
-        let keys = api::SyncVaultKeysResponse::from_cbor(&body).expect("deliverable keys");
-        assert_eq!(keys.keys.len(), api::MAX_SYNC_VAULT_KEY_EPOCHS);
-        assert_eq!(keys.keys.last().expect("last key").epoch, final_epoch);
-    }
-
-    #[tokio::test]
-    async fn bodyless_vault_mutations_reject_data_without_changing_state() {
-        let (store, _personal_vault, device) = test_store().await;
-        let vault = Uuid::now_v7();
-        let admin = TestAuthenticator::account_id();
-        let member = Uuid::now_v7();
-        store.create_shared_sync_vault(vault.into_bytes(), admin, &[1]).await.expect("vault");
-        store
-            .publish_shared_sync_vault_epoch(
-                vault.into_bytes(),
-                2,
-                &[storage::SharedVaultEpochWrap { account_id: admin, wrapped_vault_key: vec![2] }],
-            )
-            .await
-            .expect("second epoch");
-        store
-            .add_shared_sync_vault_member(
-                vault.into_bytes(),
-                member.into_bytes(),
-                &[
-                    storage::SharedVaultKey { epoch: 1, wrapped_vault_key: vec![3] },
-                    storage::SharedVaultKey { epoch: 2, wrapped_vault_key: vec![4] },
-                ],
-            )
-            .await
-            .expect("member");
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let routes = [
-            (Method::POST, format!("/sync/v1/vaults/{vault}/epochs/1/retire")),
-            (Method::DELETE, format!("/sync/v1/vaults/{vault}/members/{member}")),
-        ];
-
-        for (method, uri) in routes {
-            for size in [1, MAX_REQUEST_BYTES + 1] {
-                let request = request_headers(Request::builder().method(method.clone()).uri(&uri))
-                    .body(Body::from(vec![1; size]))
-                    .expect("non-empty request");
-                let response = app.clone().oneshot(request).await.expect("body rejection");
-                assert_eq!(
-                    response.status(),
-                    StatusCode::BAD_REQUEST,
-                    "{method} {uri}, {size} bytes"
-                );
-                assert_eq!(
-                    response.headers().get(header::CONTENT_TYPE).unwrap(),
-                    "application/problem+cbor"
-                );
-                let bytes =
-                    to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("problem body");
-                let problem = ProblemDetails::from_cbor(&bytes).expect("CBOR problem");
-                assert_eq!(problem.code.as_str(), "sync.invalid_request");
-                assert!(!problem.changed);
-                assert!(!problem.retryable);
-            }
-
-            let unauthenticated = Request::builder()
-                .method(method.clone())
-                .uri(&uri)
-                .body(Body::from(vec![1; MAX_REQUEST_BYTES + 1]))
-                .expect("unauthenticated request");
-            let response = app.clone().oneshot(unauthenticated).await.expect("auth response");
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            let bytes = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("auth body");
-            assert_eq!(
-                ProblemDetails::from_cbor(&bytes).expect("auth problem").code.as_str(),
-                "auth.authentication_required"
-            );
-
-            assert_eq!(
-                store
-                    .get_shared_sync_vault_keys(vault.into_bytes(), member.into_bytes())
-                    .await
-                    .expect("member keys"),
-                vec![
-                    storage::SharedVaultKey { epoch: 1, wrapped_vault_key: vec![3] },
-                    storage::SharedVaultKey { epoch: 2, wrapped_vault_key: vec![4] },
-                ]
-            );
-            let vaults = store.list_sync_vaults_for_account(admin).await.expect("admin vaults");
-            assert_eq!(vaults.len(), 1);
-            assert_eq!(vaults[0].key_epoch, 2);
-            assert!(!vaults[0].rotation_pending);
-        }
-    }
-
-    #[tokio::test]
-    async fn shared_vault_member_addition_routes_and_maps_conflicts() {
-        let (store, _personal_vault, device) = test_store().await;
-        let vault = Uuid::now_v7();
-        let admin = TestAuthenticator::account_id();
-        store
-            .create_shared_sync_vault(vault.into_bytes(), admin, &[1, 2, 3])
-            .await
-            .expect("create shared vault");
-        store
-            .publish_shared_sync_vault_epoch(
-                vault.into_bytes(),
-                2,
-                &[storage::SharedVaultEpochWrap {
-                    account_id: admin,
-                    wrapped_vault_key: vec![7, 8, 9],
-                }],
-            )
-            .await
-            .expect("publish second epoch");
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let member = Uuid::now_v7();
-        let body = api::SyncAddVaultMemberRequest {
-            account_id: member,
-            wrapped_keys: vec![
-                api::SyncVaultKey { epoch: 1, wrapped_vault_key: vec![4, 5, 6] },
-                api::SyncVaultKey { epoch: 2, wrapped_vault_key: vec![10, 11, 12] },
-            ],
-        }
-        .to_cbor()
-        .expect("member request");
-        let make_request = || {
-            request_headers(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/sync/v1/vaults/{}/members", path(vault.into_bytes())))
-                    .header(header::CONTENT_TYPE, "application/cbor"),
-            )
-            .body(Body::from(body.clone()))
-            .expect("member request builder")
-        };
-
-        let response = app.clone().oneshot(make_request()).await.expect("member response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("member response body");
-        assert_eq!(
-            api::SyncAddVaultMemberResponse::from_cbor(&response_body)
-                .expect("member response cbor")
-                .account_id,
-            member
-        );
-        assert_eq!(
-            store
-                .get_shared_sync_vault_keys(vault.into_bytes(), member.into_bytes())
-                .await
-                .expect("stored member keys"),
-            vec![
-                storage::SharedVaultKey { epoch: 1, wrapped_vault_key: vec![4, 5, 6] },
-                storage::SharedVaultKey { epoch: 2, wrapped_vault_key: vec![10, 11, 12] },
-            ]
-        );
-
-        let response =
-            app.clone().oneshot(make_request()).await.expect("duplicate member response");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("duplicate member body");
-        assert_eq!(
-            ProblemDetails::from_cbor(&response_body)
-                .expect("duplicate member problem")
-                .code
-                .as_str(),
-            "sync.conflict"
-        );
-
-        let missing_epoch_account = Uuid::now_v7();
-        let missing_epoch_body = api::SyncAddVaultMemberRequest {
-            account_id: missing_epoch_account,
-            wrapped_keys: vec![api::SyncVaultKey { epoch: 1, wrapped_vault_key: vec![10] }],
-        }
-        .to_cbor()
-        .expect("missing epoch member request");
-        let response = app
-            .oneshot(
-                request_headers(
-                    Request::builder()
-                        .method("POST")
-                        .uri(format!("/sync/v1/vaults/{}/members", path(vault.into_bytes())))
-                        .header(header::CONTENT_TYPE, "application/cbor"),
-                )
-                .body(Body::from(missing_epoch_body))
-                .expect("missing epoch request builder"),
-            )
-            .await
-            .expect("missing epoch response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("missing epoch body");
-        assert_eq!(
-            ProblemDetails::from_cbor(&response_body).expect("missing epoch problem").code.as_str(),
-            "sync.invalid_request"
-        );
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn shared_vault_member_removal_routes_and_marks_rotation() {
-        let (store, _personal_vault, device) = test_store().await;
-        let vault = Uuid::now_v7();
-        let admin = TestAuthenticator::account_id();
-        let member = Uuid::now_v7();
-        store
-            .create_shared_sync_vault(vault.into_bytes(), admin, &[1, 2, 3])
-            .await
-            .expect("create shared vault");
-        store
-            .add_shared_sync_vault_member(
-                vault.into_bytes(),
-                member.into_bytes(),
-                &[storage::SharedVaultKey { epoch: 1, wrapped_vault_key: vec![4, 5] }],
-            )
-            .await
-            .expect("add member");
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let removal_request = || {
-            request_headers(Request::builder().method("DELETE").uri(format!(
-                "/sync/v1/vaults/{}/members/{}",
-                path(vault.into_bytes()),
-                member
-            )))
-            .body(Body::empty())
-            .expect("removal request builder")
-        };
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/sync/v1/vaults/{}/members/{}", path(vault.into_bytes()), member))
-                    .body(Body::from(vec![1]))
-                    .expect("unauthenticated removal request"),
-            )
-            .await
-            .expect("unauthenticated removal response");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let denied = router(store.clone(), TestAuthenticator::new(device, false));
-        let response = denied.oneshot(removal_request()).await.expect("denied removal response");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        let response = app.clone().oneshot(removal_request()).await.expect("removal response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("removal response body");
-        assert_eq!(
-            api::SyncRemoveVaultMemberResponse::from_cbor(&response_body)
-                .expect("removal response cbor"),
-            api::SyncRemoveVaultMemberResponse { account_id: member, rotation_pending: true }
-        );
-        let response = app.clone().oneshot(removal_request()).await.expect("missing removal");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("missing removal body");
-        assert_eq!(
-            ProblemDetails::from_cbor(&response_body)
-                .expect("missing removal problem")
-                .code
-                .as_str(),
-            "sync.object_not_found"
-        );
-
-        let response = app
-            .clone()
-            .oneshot(
-                request_headers(Request::builder().method("DELETE").uri(format!(
-                    "/sync/v1/vaults/{}/members/{}",
-                    path(vault.into_bytes()),
-                    Uuid::from_bytes(admin)
-                )))
-                .body(Body::empty())
-                .expect("last admin request builder"),
-            )
-            .await
-            .expect("last admin response");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let response_body =
-            to_bytes(response.into_body(), MAX_REQUEST_BYTES).await.expect("last admin body");
-        assert_eq!(
-            ProblemDetails::from_cbor(&response_body).expect("last admin problem").code.as_str(),
-            "sync.conflict"
-        );
-
-        let response = app
-            .clone()
-            .oneshot(
-                request_headers(Request::builder().method("DELETE").uri(format!(
-                    "/sync/v1/vaults/{}/members/{}",
-                    path(vault.into_bytes()),
-                    Uuid::now_v7()
-                )))
-                .body(Body::from(vec![1]))
-                .expect("body request builder"),
-            )
-            .await
-            .expect("body response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-        let response = app
-            .oneshot(
-                request_headers(Request::builder().method("DELETE").uri(format!(
-                    "/sync/v1/vaults/{}/members/not-a-uuid",
-                    path(vault.into_bytes())
-                )))
-                .body(Body::empty())
-                .expect("malformed account request builder"),
-            )
-            .await
-            .expect("malformed account response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn committed_member_removal_notifies_only_current_vault_readers() {
-        let (store, _personal_vault, admin_device) = test_store().await;
-        let vault = Uuid::now_v7();
-        let member = Uuid::now_v7();
-        store
-            .create_shared_sync_vault(vault.into_bytes(), TestAuthenticator::account_id(), &[1])
-            .await
-            .expect("create shared vault");
-        store
-            .add_shared_sync_vault_member(
-                vault.into_bytes(),
-                member.into_bytes(),
-                &[storage::SharedVaultKey { epoch: 1, wrapped_vault_key: vec![2] }],
-            )
-            .await
-            .expect("add member");
-
-        let remaining_reader = Uuid::now_v7().into_bytes();
-        let removed_reader = Uuid::now_v7().into_bytes();
-        let revoked_reader = Uuid::now_v7().into_bytes();
-        let hub = NotificationHub::default();
-        let mut admin_events = hub.subscribe(TestAuthenticator::identity(admin_device));
-        let mut remaining_events = hub.subscribe(TestAuthenticator::identity(remaining_reader));
-        let mut removed_events = hub.subscribe(TestAuthenticator::identity(removed_reader));
-        let mut revoked_events = hub.subscribe(TestAuthenticator::identity(revoked_reader));
-        let mut authenticator = TestAuthenticator::new(admin_device, true);
-        authenticator.denied_read = Some((removed_reader, vault.into_bytes()));
-        authenticator.denied_notifications = Some(revoked_reader);
-        let app = router_with_notifications(store.clone(), authenticator, hub);
-        let removal_request = |account: Uuid| {
-            request_headers(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/sync/v1/vaults/{}/members/{account}", path(vault.into_bytes()))),
-            )
-            .body(Body::empty())
-            .expect("removal request builder")
-        };
-
-        let response = app
-            .clone()
-            .oneshot(removal_request(Uuid::from_bytes(TestAuthenticator::account_id())))
-            .await
-            .expect("last admin response");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let response = app
-            .clone()
-            .oneshot(removal_request(Uuid::now_v7()))
-            .await
-            .expect("missing member response");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(matches!(admin_events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
-
-        let response = app.clone().oneshot(removal_request(member)).await.expect("remove member");
-        assert_eq!(response.status(), StatusCode::OK);
-        let expected = api::SyncNotification::RotationPending { vault };
-        assert_eq!(
-            api::SyncNotification::from_cbor(&admin_events.try_recv().expect("admin event")),
-            Ok(expected.clone())
-        );
-        assert_eq!(
-            api::SyncNotification::from_cbor(&remaining_events.try_recv().expect("reader event")),
-            Ok(expected)
-        );
-        assert!(matches!(removed_events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
-        assert!(matches!(revoked_events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
-
-        let response = app.clone().oneshot(removal_request(member)).await.expect("repeat removal");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(matches!(admin_events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
-
-        let next_member = Uuid::now_v7();
-        store
-            .add_shared_sync_vault_member(
-                vault.into_bytes(),
-                next_member.into_bytes(),
-                &[storage::SharedVaultKey { epoch: 1, wrapped_vault_key: vec![3] }],
-            )
-            .await
-            .expect("add next member");
-        drop(admin_events);
-        drop(remaining_events);
-        drop(removed_events);
-        drop(revoked_events);
-        let response =
-            app.oneshot(removal_request(next_member)).await.expect("remove without peers");
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn shared_vault_creation_preserves_auth_and_request_boundaries() {
-        let (store, _vault, device) = test_store().await;
-        let request = || {
-            Request::builder()
-                .method("POST")
-                .uri("/sync/v1/vaults")
-                .header(header::CONTENT_TYPE, "application/cbor")
-        };
-        let app = router(store.clone(), TestAuthenticator::new(device, true));
-        let response = app
-            .clone()
-            .oneshot(request().body(Body::from(vec![0xf6])).expect("malformed request"))
-            .await
-            .expect("malformed response");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-
-        let body =
-            api::SyncCreateVaultRequest { vault_id: Uuid::now_v7(), wrapped_vault_key: vec![1] }
-                .to_cbor()
-                .expect("valid request");
-        let denied = router(store.clone(), TestAuthenticator::new(device, false));
-        let response = denied
-            .oneshot(request_headers(request()).body(Body::from(body)).expect("denied request"))
-            .await
-            .expect("denied response");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        let missing_member = router(store, TestAuthenticator::new(device, true));
-        let response = missing_member
-            .oneshot(
-                request_headers(
-                    Request::builder()
-                        .uri(format!("/sync/v1/vaults/{}/keys", path(Uuid::now_v7().into_bytes()))),
-                )
-                .body(Body::empty())
-                .expect("missing keys request"),
-            )
-            .await
-            .expect("missing keys response");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     fn key_update(device_ids: [storage::DeviceId; 2]) -> api::SyncAccountKeyBundleUpdate {
@@ -5525,31 +4337,6 @@ mod tests {
             .expect("inject stored certificate");
         }
         assert_invalid_stored_read(&app, "/sync/v1/keys").await;
-    }
-
-    #[tokio::test]
-    async fn excessive_stored_vault_key_epochs_are_unavailable() {
-        let (store, _personal_vault, device) = test_store().await;
-        let vault = Uuid::now_v7().into_bytes();
-        let account = TestAuthenticator::account_id();
-        store.create_shared_sync_vault(vault, account, &[1]).await.expect("shared vault");
-        let excess_epoch =
-            i64::try_from(api::MAX_SYNC_VAULT_KEY_EPOCHS).expect("bounded epochs") + 1;
-        for epoch in 2..=excess_epoch {
-            sqlx::query(
-                "INSERT INTO sync_vault_member_keys (vault_id, account_id, epoch, wrapped_vault_key) \
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(vault.as_slice())
-            .bind(account.as_slice())
-            .bind(epoch)
-            .bind([1_u8].as_slice())
-            .execute(store.pool())
-            .await
-            .expect("legacy key epoch");
-        }
-        let app = router(store, TestAuthenticator::new(device, true));
-        assert_invalid_stored_read(&app, &format!("/sync/v1/vaults/{}/keys", path(vault))).await;
     }
 
     #[tokio::test]

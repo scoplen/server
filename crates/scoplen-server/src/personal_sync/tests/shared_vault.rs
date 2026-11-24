@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use scoplen_api::{
+    organization::OrganizationCreateRequest,
+    sync::{
+        SyncCreateVaultRequest, SyncCreateVaultResponse, SyncSharedVaultKeyDelivery, VaultKind,
+    },
+};
+use scoplen_crypto::{
+    AccountKemKeyPair, SharedVaultAuthorityContext, SharedVaultKeyWrap, SharedVaultWrapContext,
+    SharedVaultWrapOperation, SharedVaultWrapParty, VaultKey,
+};
+use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
+use scoplen_sync::http::shared_vault_candidate_router;
+
+const CREATE: &str = "/sync/v1/vaults";
+
+async fn device_request(
+    address: SocketAddr,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Reply {
+    let authorization = format!("DPoP {token}");
+    let proof = proof(method, path.split('?').next().expect("path"), token);
+    http(
+        address,
+        method,
+        path,
+        body,
+        &[
+            ("Authorization", &authorization),
+            ("DPoP", &proof),
+            ("Content-Type", "application/cbor"),
+        ],
+    )
+    .await
+}
+
+fn signer(directory: &std::path::Path) -> LocalAuditSigner {
+    let path = directory.join("fixture-audit.key");
+    std::fs::write(&path, "2a".repeat(32)).expect("test audit key");
+    LocalAuditSigner::load(path).expect("audit signer")
+}
+
+macro_rules! candidate {
+    ($store:expr, $directory:expr, $seed:ident, $backend:ident) => {{
+        let store = $store;
+        let directory = $directory;
+        let (account, device, personal) = $seed(store).await;
+        let (_, foreign_device, _) = $seed(store).await;
+        let recipient = AccountKemKeyPair::from_private_bytes(&[4; 32]).expect("Account KEM");
+        let kem_key: [u8; 32] = recipient.public_key().try_into().expect("X25519 public key");
+        sqlx::query("UPDATE identity_accounts SET account_kem_public_key=$1 WHERE account_id=$2")
+            .bind(kem_key.as_slice())
+            .bind(account.as_bytes().as_slice())
+            .execute(store.pool())
+            .await
+            .expect("fixture public Account KEM");
+        let principal = store
+            .current_device_principal(device.into_bytes())
+            .await
+            .expect("current Device")
+            .expect("active Device");
+        let expires =
+            u64::try_from(OffsetDateTime::now_utc().unix_timestamp()).expect("clock") + 600;
+        let organization = store
+            .create_organization(
+                &principal,
+                expires,
+                true,
+                Uuid::now_v7(),
+                &OrganizationCreateRequest::new("Native credential team").expect("team request"),
+            )
+            .await
+            .expect("native team");
+        let vault = Uuid::now_v7();
+        let author = SharedVaultWrapParty {
+            account,
+            membership: organization.membership.id,
+            revision: 1,
+            signing_key: account_key().public_key(),
+        };
+        let context = SharedVaultWrapContext {
+            operation: SharedVaultWrapOperation::Create,
+            organization: organization.id,
+            vault,
+            epoch: 1,
+            author,
+            recipient: author,
+            recipient_kem_key: kem_key,
+        };
+        let key = VaultKey::from_slice(&[8; 32]).expect("fixture key");
+        let wrap = SharedVaultKeyWrap::seal(&context, &account_key(), &key).expect("signed wrap");
+        let request = SyncCreateVaultRequest {
+            organization: organization.id,
+            vault_id: vault,
+            creator_key_revision: 1,
+            wrapped_vault_key: wrap.encode().to_vec(),
+        };
+        let wire = request.to_cbor().expect("canonical request");
+        let kms = kms(directory);
+        let read_only = read_only_token(
+            &store.ensure_device_token_keyring(&*kms).await.expect("keyring"),
+            account,
+            device,
+        );
+        let audit = signer(directory);
+        let trusted_audit = audit.verification_key();
+        let backend = AuthBackend::$backend(Arc::new((*store).clone()));
+        let native = PersonalSyncAuthenticator::new(backend.clone(), kms.clone(), ORIGIN.into());
+        let app = shared_vault_candidate_router(Arc::new((*store).clone()), native, audit)
+            .merge(crate::device_auth::router(ORIGIN.into(), backend, kms));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("candidate listener");
+        let address = listener.local_addr().expect("candidate address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .expect("serve candidate");
+        });
+
+        let token = issue_token(address, device).await;
+        let foreign = issue_token(address, foreign_device).await;
+        let denied = device_request(address, &read_only, "POST", CREATE, &wire).await;
+        problem(&denied, 403, "policy.denied");
+        let denied = device_request(address, &foreign, "POST", CREATE, &wire).await;
+        problem(&denied, 404, "sync.object_not_found");
+        let query =
+            device_request(address, &token, "POST", "/sync/v1/vaults?legacy=1", &wire).await;
+        problem(&query, 400, "sync.invalid_request");
+        let big_body = vec![0; scoplen_api::sync::MAX_SYNC_VAULT_CREATE_BODY_BYTES + 1];
+        let rejected = device_request(address, &token, "POST", CREATE, &big_body).await;
+        problem(&rejected, 413, "sync.invalid_request");
+        let invalid = device_request(address, &token, "POST", CREATE, &[0xa0]).await;
+        problem(&invalid, 400, "sync.invalid_request");
+        let binding = format!("DPoP {token}");
+        let one_proof = proof("POST", CREATE, &token);
+        let headers = [
+            ("Authorization", binding.as_str()),
+            ("DPoP", one_proof.as_str()),
+            ("Content-Type", "application/cbor"),
+        ];
+        let created = http(address, "POST", CREATE, &wire, &headers).await;
+        assert_eq!(created.status, 200);
+        assert!(created.headers.contains("cache-control: no-store"));
+        let created = SyncCreateVaultResponse::from_cbor(&created.body).expect("Shared descriptor");
+        created.validate_for_request(&request).expect("bound response");
+        let replay = http(address, "POST", CREATE, &wire, &headers).await;
+        problem(&replay, 401, "auth.authentication_required");
+        let duplicate = device_request(address, &token, "POST", CREATE, &wire).await;
+        problem(&duplicate, 409, "sync.conflict");
+        assert!(!ProblemDetails::from_cbor(&duplicate.body).expect("conflict").retryable);
+
+        let session = SyncSessionRequest {
+            client_version: "0.1.0".into(),
+            model_version: 1,
+            device_id: device,
+        }
+        .to_cbor()
+        .expect("session");
+        let discovery = device_request(address, &token, "POST", "/sync/v1/session", &session).await;
+        assert_eq!(discovery.status, 200);
+        let discovery = SyncSessionResponse::from_cbor(&discovery.body).expect("visible vaults");
+        assert!(discovery.vaults.iter().any(|value| value == &created.vault));
+        assert!(
+            discovery
+                .vaults
+                .iter()
+                .any(|value| value.id == personal && value.kind == VaultKind::Personal)
+        );
+        let keys_path = format!("/sync/v1/vaults/{vault}/keys");
+        let unseen = device_request(address, &foreign, "GET", &keys_path, &[]).await;
+        problem(&unseen, 404, "sync.object_not_found");
+        let with_body = device_request(address, &token, "GET", &keys_path, b"not empty").await;
+        problem(&with_body, 400, "sync.invalid_request");
+        let delivery = device_request(address, &read_only, "GET", &keys_path, &[]).await;
+        assert_eq!(delivery.status, 200);
+        assert!(delivery.headers.contains("cache-control: no-store"));
+        let delivered =
+            SyncSharedVaultKeyDelivery::from_cbor(&delivery.body).expect("K-4 evidence");
+        assert_eq!(
+            (
+                delivered.organization,
+                delivered.vault_id,
+                delivered.account_id,
+                delivered.membership_id
+            ),
+            (organization.id, vault, account, organization.membership.id)
+        );
+        let authority = SharedVaultAuthorityContext {
+            wrap: context,
+            recipient_admission: delivered.admission_id,
+            author_kem_key: kem_key,
+        };
+        let (opened, _) = delivered.keys[0]
+            .authority_receipt
+            .open(
+                &authority,
+                &delivered.keys[0].wrapped_vault_key,
+                &trusted_audit,
+                None,
+                &recipient,
+            )
+            .expect("authorized key opens");
+        assert!(opened.as_bytes() == key.as_bytes());
+        let personal_key = device_request(
+            address,
+            &token,
+            "GET",
+            &format!("/sync/v1/vaults/{personal}/keys"),
+            &[],
+        )
+        .await;
+        assert_eq!(personal_key.status, 200);
+        assert!(SyncVaultKeysResponse::from_cbor(&personal_key.body).is_ok());
+        sqlx::query("UPDATE organization_memberships SET status='suspended' WHERE id=$1")
+            .bind(organization.membership.id.as_bytes().as_slice())
+            .execute(store.pool())
+            .await
+            .expect("fixture suspension");
+        let withdrawn = device_request(address, &token, "GET", &keys_path, &[]).await;
+        problem(&withdrawn, 404, "sync.object_not_found");
+        let after = device_request(address, &token, "POST", "/sync/v1/session", &session).await;
+        assert_eq!(after.status, 200);
+        let after = SyncSessionResponse::from_cbor(&after.body).expect("session after suspension");
+        assert!(!after.vaults.iter().any(|value| value.id == vault));
+        server.abort();
+        let _ = server.await;
+    }};
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "Cover the native Device HTTP lifecycle")]
+async fn sqlite_shared_vault_candidate_uses_device_proof_and_delivers_initial_key() {
+    let directory = directory();
+    let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("SQLite");
+    candidate!(&store, &directory, seed_sqlite, Sqlite);
+    store.pool().close().await;
+    crate::test_support::remove_test_directory(directory).await;
+}
+
+#[cfg(feature = "postgres-integration")]
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "Cover the native Device HTTP lifecycle")]
+async fn postgres_shared_vault_candidate_uses_device_proof_and_delivers_initial_key() {
+    let directory = directory();
+    let database = std::env::var("SCOPLEN_TEST_DATABASE_URL").expect("owned database");
+    let admin = sqlx::PgPool::connect(&database).await.expect("admin");
+    let schema = format!("shared_vault_http_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&admin).await.expect("fixture schema");
+    let mut url = url::Url::parse(&database).expect("database URL");
+    url.query_pairs_mut().append_pair("options", &format!("-csearch_path={schema}"));
+    let store = PostgresStore::connect(url.as_str()).await.expect("PostgreSQL");
+    candidate!(&store, &directory, seed_postgres, Postgres);
+    store.pool().close().await;
+    admin.close().await;
+    crate::test_support::remove_test_directory(directory).await;
+}

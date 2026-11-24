@@ -261,6 +261,16 @@ impl SyncAuthenticator for PersonalSyncAuthenticator {
         ))
     }
 
+    async fn authenticate_shared_vault(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Result<(CurrentPrincipal, u64), AuthFailure> {
+        let operation = operation_for(method, uri).ok_or_else(policy_denied)?;
+        self.authenticate_request(operation, method, uri, headers).await
+    }
+
     async fn organization_vaults(
         &self,
         identity: AuthenticatedDevice,
@@ -596,6 +606,7 @@ fn operation_for(method: &Method, uri: &Uri) -> Option<DeviceAccessOperation> {
     let template = match segments.as_slice() {
         ["", "sync", "v1", "session"] => "/sync/v1/session",
         ["", "sync", "v1", "keys"] => "/sync/v1/keys",
+        ["", "sync", "v1", "vaults"] => "/sync/v1/vaults",
         ["", "sync", "v1", "vaults", vault, leaf] if canonical_id(vault) => match *leaf {
             "keys" => "/sync/v1/vaults/{vault}/keys",
             "changes" => "/sync/v1/vaults/{vault}/changes",
@@ -746,6 +757,7 @@ fn storage_unavailable() -> AuthFailure {
 mod tests {
     mod interactive_credential;
     mod limits;
+    mod shared_vault;
     mod write_admission;
     use super::*;
 

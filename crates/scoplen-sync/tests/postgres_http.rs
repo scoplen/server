@@ -761,149 +761,67 @@ async fn postgres_router_personal_sync_and_keys_round_trip() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn postgres_router_shared_vault_mutations_and_membership() {
-    let url = std::env::var("SCOPLEN_TEST_DATABASE_URL")
-        .expect("SCOPLEN_TEST_DATABASE_URL is required for PostgreSQL integration tests");
-    let limits =
-        storage::SyncCardinalityLimits { max_shared_vaults_per_account: 1, ..Default::default() };
-    let store = Arc::new(
-        PostgresStore::connect_with_sync_limits(&url, limits, api::SyncWriteLimits::default())
-            .await
-            .expect("connect PostgreSQL 17 with quota"),
-    );
+async fn postgres_personal_router_keeps_unscoped_shared_vaults_closed() {
+    let store = store().await;
     let account = Uuid::now_v7();
-    let member = Uuid::now_v7();
     let device = Uuid::now_v7();
-    let vault = Uuid::now_v7();
-    let hub = NotificationHub::default();
-    let mut notifications = hub.subscribe(AuthenticatedDevice {
-        device_id: device.into_bytes(),
-        account_id: account.into_bytes(),
-    });
-    let auth = TestAuthenticator {
-        account: account.into_bytes(),
-        device: device.into_bytes(),
-        vault_access: true,
-        vault: None,
-    };
-    let worker = fanout(store.clone(), auth.clone(), hub.clone(), vault).await;
-    let app = router_with_notifications(store.clone(), auth, hub);
-    let create = api::SyncCreateVaultRequest { vault_id: vault, wrapped_vault_key: vec![1] };
-    let response =
-        send(&app, Method::POST, "/sync/v1/vaults", create.to_cbor().expect("create")).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        api::SyncCreateVaultResponse::from_cbor(&bytes(response).await).expect("created").vault.id,
-        vault
-    );
-    assert_problem(
-        send(&app, Method::POST, "/sync/v1/vaults", create.to_cbor().expect("duplicate")).await,
-        StatusCode::CONFLICT,
-        "sync.conflict",
-    )
-    .await;
-    let over_quota =
-        api::SyncCreateVaultRequest { vault_id: Uuid::now_v7(), wrapped_vault_key: vec![9] };
-    assert_problem(
-        send(&app, Method::POST, "/sync/v1/vaults", over_quota.to_cbor().expect("quota request"))
-            .await,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "sync.quota_exceeded",
-    )
-    .await;
-
-    let epoch_uri = format!("/sync/v1/vaults/{vault}/epochs");
-    let epoch = api::SyncPublishVaultEpochRequest {
-        epoch: 2,
-        wrapped_keys: vec![api::SyncVaultEpochWrap {
-            account_id: account,
-            wrapped_vault_key: vec![2],
-        }],
-    };
-    assert_eq!(
-        send(&app, Method::POST, &epoch_uri, epoch.to_cbor().expect("epoch")).await.status(),
-        StatusCode::OK
-    );
-    let add_uri = format!("/sync/v1/vaults/{vault}/members");
-    let add = api::SyncAddVaultMemberRequest {
-        account_id: member,
-        wrapped_keys: vec![
-            api::SyncVaultKey { epoch: 1, wrapped_vault_key: vec![3] },
-            api::SyncVaultKey { epoch: 2, wrapped_vault_key: vec![4] },
-        ],
-    };
-    assert_eq!(
-        send(&app, Method::POST, &add_uri, add.to_cbor().expect("add member")).await.status(),
-        StatusCode::OK
-    );
-    let member_app = router_with_notifications(
+    let personal = Uuid::now_v7();
+    let shared = Uuid::now_v7();
+    store
+        .create_personal_sync_vault(personal.into_bytes(), account.into_bytes(), &[1])
+        .await
+        .expect("Personal vault");
+    store
+        .create_shared_sync_vault(shared.into_bytes(), account.into_bytes(), &[2])
+        .await
+        .expect("legacy Shared vault");
+    let app = router_with_notifications(
         store.clone(),
         TestAuthenticator {
-            account: member.into_bytes(),
-            device: Uuid::now_v7().into_bytes(),
+            account: account.into_bytes(),
+            device: device.into_bytes(),
             vault_access: true,
             vault: None,
         },
         NotificationHub::default(),
     );
-    let keys_uri = format!("/sync/v1/vaults/{vault}/keys");
-    let response = send(&member_app, Method::GET, &keys_uri, vec![]).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let member_keys =
-        api::SyncVaultKeysResponse::from_cbor(&bytes(response).await).expect("member keys");
-    assert_eq!(member_keys.keys.len(), 2);
-    assert_eq!(member_keys.keys[1].wrapped_vault_key, vec![4]);
 
-    let remove_uri = format!("/sync/v1/vaults/{vault}/members/{member}");
-    assert_eq!(send(&app, Method::DELETE, &remove_uri, vec![]).await.status(), StatusCode::OK);
-    assert_eq!(
-        api::SyncNotification::from_cbor(
-            &tokio::time::timeout(Duration::from_secs(5), notifications.recv())
-                .await
-                .expect("delivery bound")
-                .expect("rotation notification")
-        )
-        .expect("notification CBOR"),
-        api::SyncNotification::RotationPending { vault }
-    );
+    for (method, path) in [
+        (Method::POST, "/sync/v1/vaults".into()),
+        (Method::POST, format!("/sync/v1/vaults/{shared}/epochs")),
+        (Method::POST, format!("/sync/v1/vaults/{shared}/epochs/1/retire")),
+        (Method::POST, format!("/sync/v1/vaults/{shared}/members")),
+        (Method::DELETE, format!("/sync/v1/vaults/{shared}/members/{account}")),
+    ] {
+        let response = send(&app, method, &path, vec![]).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
     assert_problem(
-        send(&member_app, Method::GET, &keys_uri, vec![]).await,
+        send(&app, Method::GET, &format!("/sync/v1/vaults/{shared}/keys"), vec![]).await,
         StatusCode::NOT_FOUND,
         "sync.object_not_found",
     )
     .await;
-    let retire_uri = format!("/sync/v1/vaults/{vault}/epochs/1/retire");
-    assert_eq!(send(&app, Method::POST, &retire_uri, vec![]).await.status(), StatusCode::OK);
-    let response = send(&app, Method::GET, &keys_uri, vec![]).await;
+
+    let session = api::SyncSessionRequest {
+        client_version: "0.1.0".into(),
+        model_version: CURRENT_SCHEMA_VERSION,
+        device_id: device,
+    };
+    let response =
+        send(&app, Method::POST, "/sync/v1/session", session.to_cbor().expect("session")).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let owner_keys =
-        api::SyncVaultKeysResponse::from_cbor(&bytes(response).await).expect("owner keys");
-    assert_eq!(owner_keys.keys.len(), 1);
-    assert_eq!(owner_keys.keys[0].epoch, 2);
-    assert_problem(
-        send(
-            &router_with_notifications(
-                store.clone(),
-                TestAuthenticator {
-                    account: account.into_bytes(),
-                    device: device.into_bytes(),
-                    vault_access: false,
-                    vault: None,
-                },
-                NotificationHub::default(),
-            ),
-            Method::GET,
-            &keys_uri,
-            vec![],
-        )
-        .await,
-        StatusCode::FORBIDDEN,
-        "policy.denied",
-    )
-    .await;
-    worker.abort();
-    let _ = worker.await;
+    let session = api::SyncSessionResponse::from_cbor(&bytes(response).await).expect("discovery");
+    assert_eq!(session.vaults.len(), 1);
+    assert_eq!(session.vaults[0].id, personal);
+    assert_eq!(session.vaults[0].kind, api::VaultKind::Personal);
+
+    let response =
+        send(&app, Method::GET, &format!("/sync/v1/vaults/{personal}/keys"), vec![]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let keys =
+        api::SyncVaultKeysResponse::from_cbor(&bytes(response).await).expect("Personal keys");
+    assert_eq!(keys.keys[0].wrapped_vault_key, vec![1]);
     store.pool().close().await;
 }
 

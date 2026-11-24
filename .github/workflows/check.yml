@@ -287,6 +287,14 @@ jobs:
         run: cargo test -p scoplen-store --test sync --features postgres-integration
       - name: Check PostgreSQL authenticated sync router
         run: cargo test -p scoplen-sync --test postgres_http --features postgres-integration
+      - name: Check Shared vault creation and audit transactions on both stores
+        run: >-
+          cargo test --locked -p scoplen-store --test shared_vault_creation
+          --features postgres-integration -- --test-threads=1
+      - name: Check enrolled Device creation and key delivery on the Shared vault candidate router
+        run: >-
+          cargo test --locked -p scoplen-server --lib --features postgres-integration
+          shared_vault_candidate_uses_device_proof_and_delivers_initial_key -- --test-threads=1
       - name: Check configurable sync limits on PostgreSQL HTTP and storage
         run: cargo test --locked -p scoplen-sync --lib --features postgres-integration http::tests::limits::postgres_configurable_sync_limits_round_trip_and_reopen -- --exact
       - name: Check PostgreSQL durable write-admission clocks, cleanup and independent devices

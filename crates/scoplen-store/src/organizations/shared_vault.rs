@@ -188,6 +188,47 @@ macro_rules! shared_vaults {
                 })
             }
 
+            /// List only Shared vault admissions held by the current native Device's Account.
+            ///
+            /// # Errors
+            /// Returns current authentication or storage failure without a partial list.
+            pub async fn list_organization_shared_vaults(
+                &self, expected: &CurrentPrincipal, expires_at: u64,
+            ) -> Result<Vec<SessionVault>, Error> {
+                let mut tx = self.pool.begin().await?;
+                let account_id = expected.account_id;
+                $lock(&mut tx, &account_id, false).await?;
+                $actor(&mut tx, expected, expires_at).await?;
+                let rows = sqlx::query::<$db>(
+                    "SELECT v.vault_id, r.organization_id, v.current_seq, m.key_epoch, v.rotation_pending
+                     FROM organization_shared_vault_admissions a
+                       JOIN organization_shared_vault_recipients r ON r.vault_id=a.vault_id AND r.account_id=a.account_id
+                       JOIN organization_memberships member ON member.id=a.membership_id AND member.organization_id=r.organization_id
+                       JOIN organizations o ON o.id=r.organization_id
+                       JOIN sync_vaults v ON v.vault_id=r.vault_id
+                       JOIN sync_vault_members m ON m.vault_id=r.vault_id AND m.account_id=a.account_id
+                     WHERE a.account_id=$1 AND member.status='active' AND o.dissolved_at_ms IS NULL
+                     ORDER BY v.vault_id",
+                ).bind(account_id.as_slice()).fetch_all(&mut *tx).await?;
+                let vaults = rows.iter().map(|row| {
+                    let id = |column| Uuid::from_slice(&row.try_get::<Vec<u8>,_>(column)?)
+                        .map_err(|_| Error::StorageUnavailable);
+                    let number = |column| u64::try_from(row.try_get::<i64,_>(column)?)
+                        .map_err(|_| Error::StorageUnavailable);
+                    Ok(SessionVault {
+                        id: id("vault_id")?,
+                        kind: VaultKind::Shared { organization: id("organization_id")? },
+                        seq: number("current_seq")?,
+                        key_epoch: number("key_epoch")?,
+                        rotation_pending: row.try_get("rotation_pending")?,
+                        organization: None,
+                    })
+                }).collect::<Result<_,Error>>()?;
+                $actor(&mut tx, expected, expires_at).await?;
+                tx.commit().await?;
+                Ok(vaults)
+            }
+
             /// Read the complete eligible key history for the current Device and admission.
             ///
             /// # Errors
