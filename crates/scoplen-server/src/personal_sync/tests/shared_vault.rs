@@ -11,12 +11,16 @@ use scoplen_api::{
         SyncVaultKey, SyncVaultRecipient, SyncVaultRecipientsResponse, SyncVersionsResponse,
         VaultKind,
     },
-    team::{TeamInvitationAcceptRequest, TeamInvitationCreateRequest, TeamRole},
+    team::{
+        TeamInvitationAcceptRequest, TeamInvitationCreateRequest, TeamMemberStatus,
+        TeamMemberUpdateRequest, TeamRole,
+    },
 };
 use scoplen_crypto::{
-    AccountKemKeyPair, PasswordArkWrap, PasswordBootstrapContext, PasswordSecrets, SecretBytes,
-    SecretVec, SharedVaultAuthorityContext, SharedVaultKeyWrap, SharedVaultWrapContext,
-    SharedVaultWrapOperation, SharedVaultWrapParty, TeamInvitationPassword, VaultKey,
+    AccountKemKeyPair, AccountKemKeyWrap, PasswordArkWrap, PasswordBootstrapContext,
+    PasswordSecrets, SecretBytes, SecretVec, SharedVaultAuthorityContext, SharedVaultKeyWrap,
+    SharedVaultWrapContext, SharedVaultWrapOperation, SharedVaultWrapParty, TeamInvitationPassword,
+    VaultKey,
 };
 use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
 use scoplen_store::organizations::OrganizationStoreError;
@@ -91,10 +95,21 @@ fn signer(directory: &std::path::Path) -> LocalAuditSigner {
     LocalAuditSigner::load(path).expect("audit signer")
 }
 
-fn named_recipient() -> AccountRegistrationPayload {
-    let root = Ed25519SigningKey::from_bytes(&[8; 32]).expect("recipient signing key");
-    let identity = crate::test_legacy_identity::LegacyIdentity::new(&root, &device_key());
-    let username = "shared-vault-recipient";
+fn named_account(
+    username: &str,
+    root: &Ed25519SigningKey,
+    kem: &AccountKemKeyPair,
+) -> AccountRegistrationPayload {
+    let mut identity = crate::test_legacy_identity::LegacyIdentity::new(root, &device_key());
+    let ark = SecretBytes::new([11; 32]);
+    identity.account_kem_public_key = kem.public_key().try_into().expect("Account KEM size");
+    identity.key_bundle_update.account_kem_key =
+        AccountKemKeyWrap::seal(identity.account_id, &ark, kem)
+            .expect("Account KEM wrap")
+            .encode()
+            .to_vec();
+    identity.key_bundle_update.signature =
+        root.sign(&identity.key_bundle_update.signature_input().expect("bundle input")).to_vec();
     let secrets = PasswordSecrets::create(
         ORIGIN,
         username,
@@ -121,7 +136,7 @@ fn named_recipient() -> AccountRegistrationPayload {
         account_kem_public_key: identity.account_kem_public_key,
         password_salt: *secrets.context().salt(),
         verifier: *secrets.verifier().as_bytes(),
-        password_ark: PasswordArkWrap::seal(&secrets, &context, &SecretBytes::new([11; 32]))
+        password_ark: PasswordArkWrap::seal(&secrets, &context, &ark)
             .expect("bound password wrap")
             .encode(),
         device_certificate: identity.device_certificate.encode().expect("signed Device"),
@@ -160,27 +175,35 @@ fn epoch_request(
     SyncPublishVaultEpochRequest { epoch: u64::from(epoch), wrapped_keys }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Departure {
+    Recipient,
+    LastVaultAdmin,
+}
+
 macro_rules! candidate {
-    ($store:expr, $directory:expr, $seed:ident, $backend:ident, $bootstrap:ident) => {{
+    ($store:expr, $directory:expr, $backend:ident, $bootstrap:ident, $departure:expr) => {{
+        'lifecycle: {
         let store = $store;
         let directory = $directory;
-        let (account, device, personal) = $seed(store).await;
         let account_id_ceiling = 32;
         store.initialize_account_id_retention(account_id_ceiling)
             .await.expect("fixture Account ID retention");
-        let named = named_recipient();
-        let (foreign_account, foreign_device) = (named.account_id, named.device_id);
-        let mut tx = store.pool().begin().await.expect("recipient fixture transaction");
-        scoplen_store::account_bootstrap::$bootstrap(&mut tx, ORIGIN, account_id_ceiling, &named, 1)
-            .await.expect("named Account bootstrap");
-        tx.commit().await.expect("recipient fixture commit");
         let recipient = AccountKemKeyPair::from_private_bytes(&[6; 32]).expect("Account KEM");
-        let kem_key: [u8; 32] = recipient.public_key().try_into().expect("X25519 public key");
         let second_recipient =
             AccountKemKeyPair::from_private_bytes(&[4; 32]).expect("Second Account KEM");
-        sqlx::query("UPDATE identity_accounts SET account_kem_public_key=$1 WHERE account_id=$2")
-            .bind(kem_key.as_slice()).bind(account.as_bytes().as_slice())
-            .execute(store.pool()).await.expect("creator fixture public Account KEM");
+        let creator = named_account("shared-vault-owner", &account_key(), &recipient);
+        let recipient_root = Ed25519SigningKey::from_bytes(&[8; 32]).expect("recipient signing key");
+        let named = named_account("shared-vault-recipient", &recipient_root, &second_recipient);
+        for account in [&creator, &named] {
+            let mut tx = store.pool().begin().await.expect("Account fixture transaction");
+            scoplen_store::account_bootstrap::$bootstrap(&mut tx, ORIGIN, account_id_ceiling, account, 1)
+                .await.expect("named Account bootstrap");
+            tx.commit().await.expect("Account fixture commit");
+        }
+        let (account, device, personal) = (creator.account_id, creator.device_id, creator.personal_vault_id);
+        let (foreign_account, foreign_device) = (named.account_id, named.device_id);
+        let kem_key = creator.account_kem_public_key;
         let principal = store
             .current_device_principal(device.into_bytes())
             .await
@@ -543,6 +566,50 @@ macro_rules! candidate {
         assert_eq!(publication_event["recipient_count"], 2);
 
         let member = store.read_team_member(&principal, expires, organization.id, member_id).await.expect("current member version");
+        if $departure == Departure::LastVaultAdmin {
+            store.change_team_member(&principal, expires, organization.id, member_id, &member.etag, true, false,
+                Some(&TeamMemberUpdateRequest { roles: vec![TeamRole::Owner], status: TeamMemberStatus::Active }))
+                .await.expect("appoint a second team Owner without changing the vault role");
+            let current = store.read_team_member(&principal, expires, organization.id, organization.membership.id)
+                .await.expect("current Owner membership");
+            store.change_team_member(&principal, expires, organization.id, organization.membership.id, &current.etag,
+                false, true, None).await.expect("native leave must succeed for the last vault admin");
+
+            let read = device_request(address, &foreign, "GET", &snapshot_path, &[]).await;
+            assert_eq!(read.status, 200);
+            let preserved = SyncSnapshotResponse::from_cbor(&read.body).expect("retained credential snapshot");
+            assert_eq!(preserved.objects.len(), 1);
+            let retained = ObjectEnvelope::decode(&preserved.objects[0].payload).expect("retained ciphertext")
+                .decrypt(vault, credential.id, &key, &device_key().public_key_sec1()).expect("retained key opens the credential");
+            assert_eq!(retained, credential);
+            let keys = device_request(address, &foreign, "GET", &keys_path, &[]).await;
+            assert_eq!(keys.status, 200);
+            let keys = SyncSharedVaultKeyDelivery::from_cbor(&keys.body).expect("retained key history");
+            assert_eq!(keys.admission_id, delivered_to_member.admission_id);
+            assert_eq!(keys.keys.len(), 2);
+            let session = SyncSessionRequest { client_version: "0.1.0".into(), model_version: 1, device_id: foreign_device }
+                .to_cbor().expect("retained Device session");
+            let discovery = device_request(address, &foreign, "POST", "/sync/v1/session", &session).await;
+            assert_eq!(discovery.status, 200);
+            assert!(SyncSessionResponse::from_cbor(&discovery.body).expect("retained vault descriptor")
+                .vaults.iter().any(|entry| entry.id == vault && entry.rotation_pending));
+
+            let blocked_write = shared_write(vault, foreign_device, 2, &next_key, &credential, Some(1));
+            problem(&device_request(address, &foreign, "POST", &objects_path, &blocked_write).await,
+                409, "sync.rotation_required");
+            problem(&device_request(address, &foreign, "POST", &members_path, &wire).await, 403, "policy.denied");
+            problem(&device_request(address, &foreign, "POST", &epochs_path, &next_wire).await, 403, "policy.denied");
+            for path in [&keys_path, &snapshot_path] {
+                problem(&device_request(address, &token, "GET", path, &[]).await, 404, "sync.object_not_found");
+            }
+            problem(&device_request(address, &token, "POST", &objects_path, &blocked_write).await, 404, "sync.object_not_found");
+            let history = device_request(address, &foreign, "GET", &history_path, &[]).await;
+            assert_eq!(history.status, 200);
+            assert_eq!(SyncVersionsResponse::from_cbor(&history.body).expect("unchanged credential history").versions.len(), 1);
+            server.abort();
+            let _ = server.await;
+            break 'lifecycle;
+        }
         store.change_team_member(&principal, expires, organization.id, member_id, &member.etag, true, false, None)
             .await.expect("native member withdrawal");
         assert_eq!(store.teammate_key_publication(&invitee, expires, organization.id, organization.membership.id).await,
@@ -663,45 +730,53 @@ macro_rules! candidate {
         assert!(!after.vaults.iter().any(|value| value.id == vault));
         server.abort();
         let _ = server.await;
+        }
     }};
 }
 
 #[tokio::test]
 #[allow(clippy::too_many_lines, reason = "Cover the native Device HTTP lifecycle")]
 async fn sqlite_shared_vault_candidate_authorizes_credential_lifecycle() {
-    let directory = directory();
-    let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("SQLite");
-    candidate!(
-        &store,
-        &directory,
-        seed_sqlite,
-        Sqlite,
-        create_sqlite_password_account_in_transaction
-    );
-    store.pool().close().await;
-    crate::test_support::remove_test_directory(directory).await;
+    for departure in [Departure::Recipient, Departure::LastVaultAdmin] {
+        let directory = directory();
+        let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("SQLite");
+        candidate!(
+            &store,
+            &directory,
+            Sqlite,
+            create_sqlite_password_account_in_transaction,
+            departure
+        );
+        store.pool().close().await;
+        crate::test_support::remove_test_directory(directory).await;
+    }
 }
 
 #[cfg(feature = "postgres-integration")]
 #[tokio::test]
 #[allow(clippy::too_many_lines, reason = "Cover the native Device HTTP lifecycle")]
 async fn postgres_shared_vault_candidate_authorizes_credential_lifecycle() {
-    let directory = directory();
     let database = std::env::var("SCOPLEN_TEST_DATABASE_URL").expect("owned database");
     let admin = sqlx::PgPool::connect(&database).await.expect("admin");
-    let schema = format!("shared_vault_http_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&admin).await.expect("fixture schema");
-    let mut url = url::Url::parse(&database).expect("database URL");
-    url.query_pairs_mut().append_pair("options", &format!("-csearch_path={schema}"));
-    let store = PostgresStore::connect(url.as_str()).await.expect("PostgreSQL");
-    candidate!(
-        &store,
-        &directory,
-        seed_postgres,
-        Postgres,
-        create_postgres_password_account_in_transaction
-    );
-    store.pool().close().await;
+    for departure in [Departure::Recipient, Departure::LastVaultAdmin] {
+        let directory = directory();
+        let schema = format!("shared_vault_http_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await
+            .expect("fixture schema");
+        let mut url = url::Url::parse(&database).expect("database URL");
+        url.query_pairs_mut().append_pair("options", &format!("-csearch_path={schema}"));
+        let store = PostgresStore::connect(url.as_str()).await.expect("PostgreSQL");
+        candidate!(
+            &store,
+            &directory,
+            Postgres,
+            create_postgres_password_account_in_transaction,
+            departure
+        );
+        store.pool().close().await;
+        crate::test_support::remove_test_directory(directory).await;
+    }
     admin.close().await;
-    crate::test_support::remove_test_directory(directory).await;
 }
