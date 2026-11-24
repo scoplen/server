@@ -609,6 +609,7 @@ fn operation_for(method: &Method, uri: &Uri) -> Option<DeviceAccessOperation> {
         ["", "sync", "v1", "vaults"] => "/sync/v1/vaults",
         ["", "sync", "v1", "vaults", vault, leaf] if canonical_id(vault) => match *leaf {
             "keys" => "/sync/v1/vaults/{vault}/keys",
+            "members" => "/sync/v1/vaults/{vault}/members",
             "recipients" => "/sync/v1/vaults/{vault}/recipients",
             "changes" => "/sync/v1/vaults/{vault}/changes",
             "snapshot" => "/sync/v1/vaults/{vault}/snapshot",

@@ -11,10 +11,16 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::Response,
 };
-use scoplen_api::sync::{MAX_SYNC_VAULT_CREATE_BODY_BYTES, SyncCreateVaultRequest};
+use scoplen_api::sync::{
+    MAX_SYNC_VAULT_CREATE_BODY_BYTES, MAX_SYNC_VAULT_MEMBER_BODY_BYTES, SyncAddVaultMemberRequest,
+    SyncCreateVaultRequest,
+};
 use scoplen_store::{
     device_authentication::CurrentPrincipal,
-    organizations::{OrganizationStoreError as StoreError, shared_vault::SharedVaultCreateError},
+    organizations::{
+        OrganizationStoreError as StoreError,
+        shared_vault::{SharedVaultAdmissionError, SharedVaultCreateError},
+    },
 };
 use uuid::Uuid;
 
@@ -72,15 +78,7 @@ pub(super) async fn create<A: SyncAuthenticator>(
         .await
         .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
     no_query(&uri, &instance)?;
-    let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
-    if content_types.next().is_none_or(|value| value.as_bytes() != b"application/cbor")
-        || content_types.next().is_some()
-    {
-        return Err(SyncHttpError::invalid(
-            &instance,
-            "Shared vault creation requires one application/cbor Content-Type.",
-        ));
-    }
+    require_single_cbor_type(&headers, &instance)?;
     let bytes = to_bytes(body, MAX_SYNC_VAULT_CREATE_BODY_BYTES).await.map_err(|_| {
         SyncHttpError::too_large(&instance, "Shared vault creation body exceeds its limit.")
     })?;
@@ -101,6 +99,81 @@ pub(super) async fn create<A: SyncAuthenticator>(
     Ok(cbor_response(response.to_cbor().map_err(|_| {
         SyncHttpError::from_store(storage::SyncStoreError::CommitOutcomeUnknown, &instance)
     })?))
+}
+
+pub(super) async fn admit<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    Path(vault): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let vault = Uuid::from_bytes(parse_uuid(&vault, "vault", &instance)?);
+    let signer = state
+        .shared_vault_signer
+        .as_deref()
+        .ok_or_else(|| problem(StoreError::NotFound, &instance))?;
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    no_query(&uri, &instance)?;
+    require_single_cbor_type(&headers, &instance)?;
+    let bytes = to_bytes(body, MAX_SYNC_VAULT_MEMBER_BODY_BYTES).await.map_err(|_| {
+        SyncHttpError::too_large(&instance, "Shared vault admission body exceeds its limit.")
+    })?;
+    let request = SyncAddVaultMemberRequest::from_cbor(&bytes).map_err(|_| {
+        SyncHttpError::invalid(&instance, "Shared vault admission requires a canonical request.")
+    })?;
+    let response = state
+        .store
+        .admit_organization_shared_vault_member(&device, expires_at, vault, &request, signer)
+        .await
+        .map_err(|error| match error {
+            SharedVaultAdmissionError::Organization(StoreError::StorageUnavailable) => {
+                SyncHttpError::known(
+                    &instance,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sync.storage_unavailable",
+                    "Storage unavailable",
+                    "Shared vault admission could not complete. No admission was committed.",
+                    false,
+                    true,
+                )
+            }
+            SharedVaultAdmissionError::Organization(error) => problem(error, &instance),
+            SharedVaultAdmissionError::RotationRequired => SyncHttpError::known(
+                &instance,
+                StatusCode::CONFLICT,
+                "sync.rotation_required",
+                "Key rotation required",
+                "Publish the next key epoch before admitting a member.",
+                false,
+                false,
+            ),
+            SharedVaultAdmissionError::QuotaExceeded(limit) => {
+                SyncHttpError::from_store(storage::SyncStoreError::QuotaExceeded(limit), &instance)
+            }
+        })?;
+    Ok(cbor_response(response.to_cbor().map_err(|_| {
+        SyncHttpError::from_store(storage::SyncStoreError::CommitOutcomeUnknown, &instance)
+    })?))
+}
+
+fn require_single_cbor_type(headers: &HeaderMap, instance: &str) -> SyncResult<()> {
+    let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
+    if content_types.next().is_none_or(|value| value.as_bytes() != b"application/cbor")
+        || content_types.next().is_some()
+    {
+        return Err(SyncHttpError::invalid(
+            instance,
+            "Shared vault writes require one application/cbor Content-Type.",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn read_keys(

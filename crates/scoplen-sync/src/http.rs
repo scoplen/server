@@ -673,6 +673,18 @@ impl SyncBackend {
         >
     );
     backend_async!(
+        admit_organization_shared_vault_member(
+            device: &CurrentPrincipal,
+            expires_at: u64,
+            vault: Uuid,
+            request: &api::SyncAddVaultMemberRequest,
+            signer: &LocalAuditSigner,
+        ) -> Result<
+            api::SyncAddVaultMemberResponse,
+            scoplen_store::organizations::shared_vault::SharedVaultAdmissionError,
+        >
+    );
+    backend_async!(
         get_personal_sync_vault_key(
             account_id: key_storage::AccountId,
         )
@@ -820,6 +832,7 @@ fn sync_router<A: SyncAuthenticator>(state: SyncHttpState<A>) -> Router {
     if state.shared_vault_signer.is_some() {
         router = router
             .route("/sync/v1/vaults", post(shared_vault::create::<A>))
+            .route("/sync/v1/vaults/{vault}/members", post(shared_vault::admit::<A>))
             .route("/sync/v1/vaults/{vault}/recipients", get(shared_vault::recipient_roster::<A>))
             .route(
                 "/sync/v1/vaults/{vault}/recipients/{membership}",

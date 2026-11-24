@@ -2663,7 +2663,7 @@ async fn lock_vault_postgres(
     Ok(())
 }
 
-async fn lock_account_postgres(
+pub(crate) async fn lock_account_postgres(
     transaction: &mut Transaction<'_, Postgres>,
     account_id: AccountId,
 ) -> Result<(), SyncStoreError> {

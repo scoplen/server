@@ -4,8 +4,9 @@ use super::*;
 use scoplen_api::{
     organization::OrganizationCreateRequest,
     sync::{
-        SyncCreateVaultRequest, SyncCreateVaultResponse, SyncSharedVaultKeyDelivery,
-        SyncVaultRecipient, SyncVaultRecipientsResponse, VaultKind,
+        SyncAddVaultMemberRequest, SyncAddVaultMemberResponse, SyncCreateVaultRequest,
+        SyncCreateVaultResponse, SyncSharedVaultKeyDelivery, SyncVaultKey, SyncVaultRecipient,
+        SyncVaultRecipientsResponse, VaultKind,
     },
 };
 use scoplen_crypto::{
@@ -54,12 +55,20 @@ macro_rules! candidate {
         let (foreign_account, foreign_device, _) = $seed(store).await;
         let recipient = AccountKemKeyPair::from_private_bytes(&[4; 32]).expect("Account KEM");
         let kem_key: [u8; 32] = recipient.public_key().try_into().expect("X25519 public key");
-        sqlx::query("UPDATE identity_accounts SET account_kem_public_key=$1 WHERE account_id=$2")
-            .bind(kem_key.as_slice())
-            .bind(account.as_bytes().as_slice())
+        let second_recipient =
+            AccountKemKeyPair::from_private_bytes(&[6; 32]).expect("Second Account KEM");
+        for (id, key) in
+            [(account, recipient.public_key()), (foreign_account, second_recipient.public_key())]
+        {
+            sqlx::query(
+                "UPDATE identity_accounts SET account_kem_public_key=$1 WHERE account_id=$2",
+            )
+            .bind(key)
+            .bind(id.as_bytes().as_slice())
             .execute(store.pool())
             .await
             .expect("fixture public Account KEM");
+        }
         let principal = store
             .current_device_principal(device.into_bytes())
             .await
@@ -220,6 +229,121 @@ macro_rules! candidate {
         let keys_path = format!("/sync/v1/vaults/{vault}/keys");
         let unseen = device_request(address, &foreign, "GET", &keys_path, &[]).await;
         problem(&unseen, 404, "sync.object_not_found");
+        let members_path = format!("/sync/v1/vaults/{vault}/members");
+        let context_for_admission = SharedVaultWrapContext {
+            operation: SharedVaultWrapOperation::Admit,
+            organization: organization.id,
+            vault,
+            epoch: 1,
+            author,
+            recipient: SharedVaultWrapParty {
+                account: prospective.account_id,
+                membership: prospective.membership_id,
+                revision: prospective.recipient_key_revision,
+                signing_key: prospective.signing_public_key,
+            },
+            recipient_kem_key: prospective.kem_public_key,
+        };
+        let admitted_wrap = SharedVaultKeyWrap::seal(&context_for_admission, &account_key(), &key)
+            .expect("signed recipient wrap");
+        let admission = SyncAddVaultMemberRequest {
+            account_id: prospective.account_id,
+            membership_id: prospective.membership_id,
+            recipient_key_revision: prospective.recipient_key_revision,
+            wrapped_keys: vec![SyncVaultKey {
+                epoch: 1,
+                wrapped_vault_key: admitted_wrap.encode().to_vec(),
+            }],
+        };
+        let wire = admission.to_cbor().expect("member request");
+        let denied = device_request(address, &foreign, "POST", &members_path, &wire).await;
+        problem(&denied, 403, "policy.denied");
+        let mut stale = admission.clone();
+        stale.recipient_key_revision += 1;
+        let stale = device_request(
+            address,
+            &token,
+            "POST",
+            &members_path,
+            &stale.to_cbor().expect("stale request"),
+        )
+        .await;
+        problem(&stale, 409, "sync.conflict");
+        assert!(!ProblemDetails::from_cbor(&stale.body).expect("stale conflict").retryable);
+        let mut substituted = admission.clone();
+        substituted.wrapped_keys[0].wrapped_vault_key[80] ^= 1;
+        let substituted = device_request(
+            address,
+            &token,
+            "POST",
+            &members_path,
+            &substituted.to_cbor().expect("substitution request"),
+        )
+        .await;
+        problem(&substituted, 400, "sync.invalid_request");
+        sqlx::query("UPDATE sync_vaults SET rotation_pending=TRUE WHERE vault_id=$1")
+            .bind(vault.as_bytes().as_slice())
+            .execute(store.pool())
+            .await
+            .expect("rotation fixture");
+        let fenced = device_request(address, &token, "POST", &members_path, &wire).await;
+        problem(&fenced, 409, "sync.rotation_required");
+        sqlx::query("UPDATE sync_vaults SET rotation_pending=FALSE WHERE vault_id=$1")
+            .bind(vault.as_bytes().as_slice())
+            .execute(store.pool())
+            .await
+            .expect("restore fixture");
+        let (reject_audit, restore_audit) = if stringify!($backend) == "Postgres" {
+            ("CREATE FUNCTION reject_shared_admission_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'owned fixture failure'; END $$;
+              CREATE TRIGGER reject_shared_admission_audit BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION reject_shared_admission_audit();",
+             "DROP TRIGGER reject_shared_admission_audit ON audit_events;")
+        } else {
+            ("CREATE TRIGGER reject_shared_admission_audit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'owned fixture failure'); END;",
+             "DROP TRIGGER reject_shared_admission_audit;")
+        };
+        sqlx::raw_sql(reject_audit).execute(store.pool()).await.expect("install fault fixture");
+        let failed_admission = device_request(address, &token, "POST", &members_path, &wire).await;
+        problem(&failed_admission, 503, "sync.storage_unavailable");
+        sqlx::raw_sql(restore_audit).execute(store.pool()).await.expect("remove fault fixture");
+        let still_unadmitted = device_request(address, &foreign, "GET", &keys_path, &[]).await;
+        problem(&still_unadmitted, 404, "sync.object_not_found");
+        let granted = device_request(address, &token, "POST", &members_path, &wire).await;
+        assert_eq!(granted.status, 200);
+        SyncAddVaultMemberResponse::from_cbor(&granted.body)
+            .expect("admission response")
+            .validate_for_request(&admission)
+            .expect("exact response");
+        let duplicate = device_request(address, &token, "POST", &members_path, &wire).await;
+        problem(&duplicate, 409, "sync.conflict");
+        let delivered_to_member = device_request(address, &foreign, "GET", &keys_path, &[]).await;
+        assert_eq!(delivered_to_member.status, 200);
+        let delivered_to_member = SyncSharedVaultKeyDelivery::from_cbor(&delivered_to_member.body)
+            .expect("member key evidence");
+        let member_authority = SharedVaultAuthorityContext {
+            wrap: context_for_admission,
+            recipient_admission: delivered_to_member.admission_id,
+            author_kem_key: kem_key,
+        };
+        let delivered_key = &delivered_to_member.keys[0];
+        let (opened, pin) = delivered_key
+            .authority_receipt
+            .open(
+                &member_authority,
+                &delivered_key.wrapped_vault_key,
+                &trusted_audit,
+                None,
+                &second_recipient,
+            )
+            .expect("new member opens admitted epoch");
+        assert!(opened.as_bytes() == key.as_bytes());
+        let (sequence, event): (i64, Vec<u8>) = sqlx::query_as(
+            "SELECT sequence,event_bytes FROM audit_events WHERE organization_id=$1 ORDER BY sequence DESC LIMIT 1")
+            .bind(organization.id.as_bytes().as_slice()).fetch_one(store.pool()).await.expect("admission audit");
+        let event: serde_json::Value = serde_json::from_slice(&event).expect("audit payload");
+        assert_eq!(pin.sequence, u64::try_from(sequence).expect("audit sequence"));
+        assert_eq!(event["action"], "organization.shared_vault_member_admitted");
+        assert_eq!(event["recipient_membership_id"], member_id.to_string());
+        assert_eq!(event["admission_id"], delivered_to_member.admission_id.to_string());
         let with_body = device_request(address, &token, "GET", &keys_path, b"not empty").await;
         problem(&with_body, 400, "sync.invalid_request");
         let delivery = device_request(address, &read_only, "GET", &keys_path, &[]).await;
