@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Pending Host approvals stay bound to their original Organization and Membership.
 
-use super::super::super::{
-    inventory::enroll_member,
-    tls::{TlsFixture, personal_sync_after_revocation},
-};
+use super::super::super::tls::{TlsFixture, personal_sync_after_revocation};
 use super::*;
 use axum::body::Body;
 use scoplen_api::{
@@ -12,6 +9,56 @@ use scoplen_api::{
     group_policy::{SimpleRule, SimpleRuleInput, SimpleRuleSelector, SimpleRuleSubject},
 };
 use scoplen_model::ObjectType;
+
+async fn invite_over_https(tls: &TlsFixture, owner: &Actor, member: &Actor, org: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    let password = TeamInvitationPassword::generate().unwrap();
+    let body = TeamInvitationCreateRequest {
+        invitation_id: id,
+        recipient_username: member.registration.payload.username.clone(),
+        roles: vec![TeamRole::Member],
+        password_verifier: password.verifier(ORIGIN, &org, &id).unwrap(),
+    }
+    .to_json()
+    .unwrap();
+    let collection = format!("/api/v1/orgs/{org}/invitations");
+    let create = TlsFixture::signed(
+        &owner.registration.device,
+        &owner.token.access_token,
+        "POST",
+        &collection,
+    )
+    .header("Origin", ORIGIN)
+    .header("Content-Type", "application/json")
+    .header("Idempotency-Key", Uuid::now_v7().to_string())
+    .body(Body::from(body.as_bytes().to_vec()))
+    .unwrap();
+    let reply = tls.send(create).await;
+    let invited = invitation(&reply, 201);
+    assert_eq!(invited.id, id);
+    assert_eq!(invited.recipient_account_id, member.registration.payload.account_id);
+    let accept = TlsFixture::signed(
+        &member.registration.device,
+        &member.token.access_token,
+        "POST",
+        &format!("{collection}/{id}/accept"),
+    )
+    .header("Origin", ORIGIN)
+    .header("Content-Type", "application/json")
+    .header("Idempotency-Key", Uuid::now_v7().to_string())
+    .body(Body::from(
+        TeamInvitationAcceptRequest { password }.to_json().unwrap().as_bytes().to_vec(),
+    ))
+    .unwrap();
+    let reply = tls.send(accept).await;
+    assert_eq!(reply.status, 200);
+    reply.private();
+    let accepted = TeamAcceptanceReceipt::from_json(&reply.body).unwrap();
+    assert_eq!(accepted.invitation_id, id);
+    assert_eq!(accepted.organization_id, org);
+    assert_eq!(accepted.account_id, member.registration.payload.account_id);
+    accepted.membership_id
+}
 
 struct Pending {
     org: Uuid,
@@ -58,7 +105,7 @@ async fn pending(
     remote_user: &str,
 ) -> Pending {
     let org = create_team(f, owner).await.id;
-    let membership = enroll_member(f, owner, member, org).await;
+    let membership = invite_over_https(tls, owner, member, org).await;
     let host = create_asset(
         f,
         browser,
@@ -122,7 +169,7 @@ async fn pending(
     Pending { org, resource }
 }
 
-async fn offboarding(f: &Fixture) {
+async fn verify_withdrawal(f: &Fixture, suspend_first: bool) {
     let owner = actor(f, "offboarding-owner").await;
     let member = actor(f, "offboarding-member").await;
     let browser = login(f, &owner.registration).await;
@@ -135,7 +182,41 @@ async fn offboarding(f: &Fixture) {
     );
     let current = tls.get(&owner, &path).await;
     assert_eq!(current.status, 200);
-    let current = TeamMemberResource::from_json(&current.body).unwrap();
+    let mut current = TeamMemberResource::from_json(&current.body).unwrap();
+    let host_path = |pending: &Pending| {
+        format!("/api/v1/orgs/{}/hosts/{}", pending.org, pending.resource.fields.host)
+    };
+    assert_eq!(tls.get(&member, &host_path(&removed)).await.status, 200);
+    if suspend_first {
+        let body = TeamMemberUpdateRequest {
+            roles: current.roles.clone(),
+            status: TeamMemberStatus::Suspended,
+        }
+        .to_json()
+        .unwrap();
+        let suspend = TlsFixture::signed(
+            &owner.registration.device,
+            &owner.token.access_token,
+            "PATCH",
+            &path,
+        )
+        .header("Origin", ORIGIN)
+        .header("Content-Type", "application/json")
+        .header("If-Match", &current.etag)
+        .body(Body::from(body))
+        .unwrap();
+        let reply = tls.send(suspend).await;
+        assert_eq!(reply.status, 200);
+        current = TeamMemberResource::from_json(&reply.body).unwrap();
+        assert_eq!(current.status, TeamMemberStatus::Suspended);
+        tls.get(&member, &host_path(&removed)).await.problem(404, "organization.not_found", false);
+        tls.get(&member, &removed.path()).await.problem(404, "organization.not_found", false);
+        removed.approve(&tls, &browser).await.problem(409, "organization.conflict", false);
+        assert_eq!(removed.grants(&tls, &owner).await.items, []);
+        assert_eq!(tls.get(&member, &host_path(&retained)).await.status, 200);
+        let personal = member.registration.payload.personal_vault_id;
+        assert_eq!(tls.get(&member, &format!("/sync/v1/vaults/{personal}/keys")).await.status, 200);
+    }
     let delete = TlsFixture::signed(&browser.key, &browser.access, "DELETE", &path)
         .header("Origin", ORIGIN)
         .header("Content-Type", "application/json")
@@ -148,9 +229,6 @@ async fn offboarding(f: &Fixture) {
     assert_eq!(resource(&tls.get(&owner, &removed.path()).await, 200), removed.resource);
     assert_eq!(removed.grants(&tls, &owner).await.items, []);
     tls.get(&member, &removed.path()).await.problem(404, "organization.not_found", false);
-    let host_path = |pending: &Pending| {
-        format!("/api/v1/orgs/{}/hosts/{}", pending.org, pending.resource.fields.host)
-    };
     tls.get(&member, &host_path(&removed)).await.problem(404, "organization.not_found", false);
     assert_eq!(tls.get(&member, &host_path(&retained)).await.status, 200);
     assert_eq!(resource(&tls.get(&member, &retained.path()).await, 200), retained.resource);
@@ -174,8 +252,22 @@ async fn offboarding(f: &Fixture) {
     personal_sync_after_revocation(&tls, &member, &owner, &[retained.org]).await;
 }
 
+async fn offboarding(f: &Fixture) {
+    verify_withdrawal(f, false).await;
+}
+
+async fn suspend_then_remove(f: &Fixture) {
+    verify_withdrawal(f, true).await;
+}
+
 browser_tests!(
     sqlite_native_team_pending_request_offboarding_over_https,
     postgres_native_team_pending_request_offboarding_over_https,
     offboarding
+);
+
+browser_tests!(
+    sqlite_native_invite_suspend_and_remove_over_https,
+    postgres_native_invite_suspend_and_remove_over_https,
+    suspend_then_remove
 );
