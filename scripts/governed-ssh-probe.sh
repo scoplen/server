@@ -26,7 +26,7 @@ CONFIG
 /usr/sbin/sshd -t -f sshd_config
 /usr/sbin/sshd -D -e -f sshd_config > sshd.log 2>&1 &
 server=$!
-trap 'kill "$server" 2>/dev/null || true' EXIT HUP INT TERM
+trap 'ssh -F ssh_config -S control.sock -O exit acceptance 2>/dev/null || true; kill "$server" 2>/dev/null || true' EXIT HUP INT TERM
 
 cat > ssh_config <<'CONFIG'
 Host acceptance
@@ -44,11 +44,21 @@ Host acceptance
     ConnectTimeout 5
 CONFIG
 attempt=0
-until ssh -F ssh_config acceptance true; do
+until ssh -F ssh_config -S control.sock -MNf acceptance; do
     attempt=$((attempt + 1))
     test "$attempt" -lt 30
     kill -0 "$server"
     sleep 0.1
 done
+touch /fixture/connected
+attempt=0
+until test -f /fixture/offboarded; do
+    attempt=$((attempt + 1))
+    test "$attempt" -lt 300
+    sleep 0.1
+done
+ssh -F ssh_config -S control.sock -O check acceptance
+ssh -F ssh_config -S control.sock -o ProxyCommand=false acceptance true
+ssh -F ssh_config acceptance true
 printf 'ls\n' | sftp -F ssh_config -b - acceptance >/dev/null
-printf 'Verified SSH and SFTP with the already-issued certificate.\n'
+printf 'Verified established SSH, new SSH and SFTP with the already-issued certificate.\n'

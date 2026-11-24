@@ -197,7 +197,7 @@ async fn activation(
     let draft = save_draft(&tls, &browser, org, &fixture.issuer).await;
     test_draft_login(f, &tls, fixture, login_fixture, &owner, &browser, &draft).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
-    activate_connection(&tls, fixture, login_fixture, &browser, &draft).await;
+    activate_connection(&tls, fixture, login_fixture, &browser, &draft, &fixture.space_id).await;
     link_member(f, &tls, fixture, member_login, &owner, org).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
 }
@@ -208,11 +208,12 @@ async fn activate_connection(
     login_fixture: &LoginFixture,
     browser: &Browser,
     draft: &DraftResource,
+    space_id: &str,
 ) -> ConnectionResource {
     let org = draft.organization_id;
     let candidate = ActivationCandidate {
         draft_generation: draft.id,
-        space_id: fixture.space_id.clone(),
+        space_id: space_id.into(),
         credentials: DraftLoginCredentials {
             client_id: SecretVec::new(fixture.client_id.as_bytes().to_vec()),
             client_secret: SecretVec::new(fixture.client_secret.as_bytes().to_vec()),
@@ -223,7 +224,7 @@ async fn activate_connection(
     let target = ConnectionTarget {
         issuer: fixture.issuer.clone(),
         client_id: fixture.client_id.clone(),
-        space_id: fixture.space_id.clone(),
+        space_id: space_id.into(),
     };
     let path = format!("/api/v1/orgs/{org}/auth-connection/activations");
     let condition = ("If-None-Match", "*");

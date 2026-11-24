@@ -5,8 +5,13 @@ use scoplen_api::{
     auth_device_proof::{DeviceProofAttempt, DeviceProofStarted},
     auth_governance::{GovernanceSetting, GovernanceStatus},
     certificate::CertificateIssuanceResponse,
+    sync::SyncVaultKeysResponse,
 };
 use ssh_key::{Certificate, PrivateKey, private::Ed25519Keypair};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::{JoinHandle, JoinSet},
+};
 
 use super::super::member_link::device_proof::CertificateCase;
 use super::*;
@@ -17,8 +22,15 @@ use crate::{
 #[derive(Deserialize)]
 struct GovernanceFixture {
     server_plane: String,
-    api_key: String,
     ssh_image: String,
+    primary: GovernanceSpace,
+    secondary: GovernanceSpace,
+}
+
+#[derive(Deserialize)]
+struct GovernanceSpace {
+    space_id: String,
+    api_key: String,
     directory_id: String,
     directory_token: String,
     sqlite: DeployedMember,
@@ -28,14 +40,61 @@ struct GovernanceFixture {
 
 #[derive(Deserialize)]
 struct DeployedMember {
+    activation_login: LoginFixture,
     login: LoginFixture,
     scim_user_id: String,
 }
 
-impl Drop for GovernanceFixture {
+impl Drop for GovernanceSpace {
     fn drop(&mut self) {
         self.api_key.zeroize();
         self.directory_token.zeroize();
+    }
+}
+
+struct DecisionRelay {
+    origin: String,
+    task: JoinHandle<()>,
+}
+
+impl DecisionRelay {
+    async fn start(upstream: &str) -> Self {
+        let mut url = url::Url::parse(upstream).expect("valid HTTPS provider origin");
+        assert_eq!(url.scheme(), "https");
+        let host = url.host_str().unwrap().to_owned();
+        assert_eq!(host, "localhost", "the disposable relay uses the same TLS name");
+        let destination = (host, url.port_or_known_default().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        url.set_port(Some(listener.local_addr().unwrap().port())).unwrap();
+        let task = tokio::spawn(async move {
+            let mut streams = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (mut downstream, _) = accepted.unwrap();
+                        let destination = destination.clone();
+                        streams.spawn(async move {
+                            if let Ok(mut upstream) = TcpStream::connect((&*destination.0, destination.1)).await {
+                                let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                            }
+                        });
+                    }
+                    Some(result) = streams.join_next() => { result.unwrap(); }
+                }
+            }
+        });
+        Self { origin: url.origin().ascii_serialization(), task }
+    }
+
+    async fn stop(&mut self) {
+        self.task.abort();
+        assert!((&mut self.task).await.unwrap_err().is_cancelled());
+    }
+}
+
+impl Drop for DecisionRelay {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -108,15 +167,15 @@ async fn enable(
     browser: &Browser,
     org: Uuid,
     revision: Uuid,
-    governance: &GovernanceFixture,
-) -> GovernanceSetting {
+    api_key: &str,
+) -> Reply {
     let body = Zeroizing::new(
         json!({
-            "connection_revision": revision, "api_key": governance.api_key.as_str(),
+            "connection_revision": revision, "api_key": api_key,
         })
         .to_string(),
     );
-    let reply = send(
+    send(
         tls,
         browser,
         "PUT",
@@ -124,7 +183,10 @@ async fn enable(
         &[("Origin", ORIGIN), ("Content-Type", "application/json"), ("If-None-Match", "*")],
         body.as_bytes(),
     )
-    .await;
+    .await
+}
+
+fn enabled_setting(reply: &Reply, org: Uuid) -> GovernanceSetting {
     assert_eq!(reply.status, 200);
     let setting = GovernanceSetting::from_http_json(
         &reply.body,
@@ -142,9 +204,10 @@ async fn exercise(
     f: &Fixture,
     issuer: &IssuerFixture,
     governance: &GovernanceFixture,
-    activation_login: &LoginFixture,
-    member: &DeployedMember,
+    members: [&DeployedMember; 2],
 ) {
+    assert_ne!(governance.primary.space_id, governance.secondary.space_id);
+    let mut relay = DecisionRelay::start(&governance.server_plane).await;
     let tls = TlsFixture::start_with_enterprise_identity(
         f,
         EnterpriseIdentitySettings {
@@ -155,7 +218,7 @@ async fn exercise(
             }],
             trusted_server_planes: vec![TrustedServerPlaneSettings {
                 issuer: issuer.issuer.clone(),
-                origin: governance.server_plane.clone(),
+                origin: relay.origin.clone(),
                 addresses: vec![issuer.allowed_address.clone()],
                 ca_certificate: Some(issuer.ca_certificate.clone()),
             }],
@@ -163,44 +226,127 @@ async fn exercise(
     )
     .await;
     let owner = actor(f, "governed-deployed-owner").await;
-    let org = create_team(f, &owner).await;
     let native = create_team(f, &owner).await.id;
     let browser = login(f, &owner.registration).await;
-    let draft = save_draft(&tls, &browser, org.id, &issuer.issuer).await;
-    let active = activate_connection(&tls, issuer, activation_login, &browser, &draft).await;
-    let setting = enable(&tls, &browser, org.id, active.id, governance).await;
-    let mut certificate = CertificateCase::setup(f, &owner, org.id, false).await;
-    certificate.issue(&tls, &owner).await.problem(403, "policy.denied", false);
-    let membership = LinkMembership { organization_id: org.id, membership_id: org.membership.id };
-    link_device(
+    let secondary_owner = actor(f, "governed-deployed-secondary-owner").await;
+    let secondary_browser = login(f, &secondary_owner.registration).await;
+    let [primary_member, secondary_member] = members;
+    let (mut primary, receipt) =
+        governed_team(f, &tls, issuer, &owner, &browser, &governance.primary, primary_member, None)
+            .await;
+    let (mut secondary, second_receipt) = governed_team(
+        f,
         &tls,
         issuer,
+        &secondary_owner,
+        &secondary_browser,
+        &governance.secondary,
+        secondary_member,
+        Some(&governance.primary.api_key),
+    )
+    .await;
+    let cedar_deny = user_ca::add_policy(
+        f,
+        &secondary_owner,
+        secondary.org,
+        "forbid(principal, action == Action::\"connect\", resource);",
+    )
+    .await;
+    secondary.issue(&tls, &secondary_owner).await.problem(403, "policy.denied", false);
+    let policy_path = format!("/api/v1/orgs/{}/policies/{}", secondary.org, cedar_deny.id);
+    assert_eq!(
+        call(f, &secondary_owner, "DELETE", &policy_path, &[], &[("If-Match", &cedar_deny.etag)])
+            .await
+            .status,
+        204
+    );
+    assert_eq!(user_ca::issued(&secondary.issue(&tls, &secondary_owner).await), second_receipt);
+
+    check_ssh(f, &governance.ssh_image, &primary, &receipt, async {
+        deprovision(issuer, &governance.primary, primary_member).await;
+        primary.issue(&tls, &owner).await.problem(403, "policy.denied", false);
+        assert_eq!(user_ca::issued(&secondary.issue(&tls, &secondary_owner).await), second_receipt);
+    })
+    .await;
+    primary.key = Uuid::now_v7();
+    primary.issue(&tls, &owner).await.problem(403, "policy.denied", false);
+    secondary.key = Uuid::now_v7();
+    user_ca::issued(&secondary.issue(&tls, &secondary_owner).await);
+    assert_eq!(f.count("SELECT count(*) FROM organization_user_certificates").await, 3);
+    assert_native_identity_boundary(&tls, &owner, &browser, primary.org, native).await;
+
+    relay.stop().await;
+    secondary.issue(&tls, &secondary_owner).await.problem(
+        503,
+        "organization.storage_unavailable",
+        true,
+    );
+    secondary.key = Uuid::now_v7();
+    secondary.issue(&tls, &secondary_owner).await.problem(
+        503,
+        "organization.storage_unavailable",
+        true,
+    );
+    let native_certificate = CertificateCase::setup(f, &owner, native, false).await;
+    user_ca::issued(&native_certificate.issue(&tls, &owner).await);
+    assert_eq!(f.count("SELECT count(*) FROM organization_user_certificates").await, 4);
+    let personal = owner.registration.payload.personal_vault_id;
+    let keys = tls.get(&owner, &format!("/sync/v1/vaults/{personal}/keys")).await;
+    assert_eq!(keys.status, 200);
+    keys.private();
+    assert_eq!(SyncVaultKeysResponse::from_cbor(&keys.body).unwrap().keys.len(), 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn governed_team(
+    f: &Fixture,
+    tls: &TlsFixture,
+    issuer: &IssuerFixture,
+    owner: &Actor,
+    browser: &Browser,
+    scope: &GovernanceSpace,
+    member: &DeployedMember,
+    wrong_key: Option<&str>,
+) -> (CertificateCase, CertificateIssuanceResponse) {
+    let org = create_team(f, owner).await;
+    let draft = save_draft(tls, browser, org.id, &issuer.issuer).await;
+    let active = activate_connection(
+        tls,
+        issuer,
+        &member.activation_login,
+        browser,
+        &draft,
+        &scope.space_id,
+    )
+    .await;
+    if let Some(key) = wrong_key {
+        enable(tls, browser, org.id, active.id, key).await.problem(403, "policy.denied", false);
+    }
+    let setting =
+        enabled_setting(&enable(tls, browser, org.id, active.id, &scope.api_key).await, org.id);
+    let certificate = CertificateCase::setup(f, owner, org.id, false).await;
+    certificate.issue(tls, owner).await.problem(403, "policy.denied", false);
+    let membership = LinkMembership { organization_id: org.id, membership_id: org.membership.id };
+    link_device(
+        tls,
+        issuer,
         &member.login,
-        &browser,
+        browser,
         membership,
         owner.registration.payload.device_id,
     )
     .await;
-    let receipt = user_ca::issued(&certificate.issue(&tls, &owner).await);
-    user_ca::verify(&receipt, &certificate.request, &certificate.ca, &owner, org.id, 1);
-    assert_eq!(user_ca::issued(&certificate.issue(&tls, &owner).await), receipt);
+    let receipt = user_ca::issued(&certificate.issue(tls, owner).await);
+    user_ca::verify(&receipt, &certificate.request, &certificate.ca, owner, org.id, 1);
+    assert_eq!(user_ca::issued(&certificate.issue(tls, owner).await), receipt);
     assert_scoped_audit(f, org.id, setting.revision).await;
 
-    deprovision(issuer, governance, member).await;
-    certificate.issue(&tls, &owner).await.problem(403, "policy.denied", false);
-    certificate.key = Uuid::now_v7();
-    certificate.issue(&tls, &owner).await.problem(403, "policy.denied", false);
-    assert_eq!(f.count("SELECT count(*) FROM organization_user_certificates").await, 1);
-
-    assert_native_identity_boundary(&tls, &owner, &browser, org.id, native).await;
-    let native_certificate = CertificateCase::setup(f, &owner, native, false).await;
-    user_ca::issued(&native_certificate.issue(&tls, &owner).await);
-    check_ssh(f, &governance.ssh_image, &certificate, &receipt).await;
+    (certificate, receipt)
 }
 
 async fn deprovision(
     issuer: &IssuerFixture,
-    governance: &GovernanceFixture,
+    governance: &GovernanceSpace,
     member: &DeployedMember,
 ) {
     let client = issuer.browser_client();
@@ -242,6 +388,7 @@ async fn check_ssh(
     image: &str,
     certificate: &CertificateCase,
     issued: &CertificateIssuanceResponse,
+    offboard: impl Future<Output = ()>,
 ) {
     let directory = f.directory.join("governed-ssh");
     std::fs::create_dir(&directory).unwrap();
@@ -259,20 +406,37 @@ async fn check_ssh(
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/governed-ssh-probe.sh"))
             .replace("\r\n", "\n");
     let image = image.to_owned();
-    let output = tokio::task::spawn_blocking(move || {
+    let mount = format!("type=bind,source={},target=/fixture", directory.display());
+    let container = tokio::task::spawn_blocking(move || {
         std::process::Command::new("docker")
             .args(["run", "--rm", "--network", "none", "--pull", "never", "--entrypoint", "sh"])
             .arg("--mount")
-            .arg(format!("type=bind,source={},target=/fixture,readonly", directory.display()))
+            .arg(mount)
             .arg(image)
             .args(["-c", &script])
             .output()
-    })
-    .await
-    .expect("join the OpenSSH acceptance process")
-    .expect("run isolated OpenSSH acceptance");
+    });
+    let withdraw = async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !directory.join("connected").is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("open the SSH session before offboarding");
+        offboard.await;
+        std::fs::write(directory.join("offboarded"), []).unwrap();
+    };
+    let (output, ()) = tokio::join!(container, withdraw);
+    let output = output
+        .expect("join the OpenSSH acceptance process")
+        .expect("run isolated OpenSSH acceptance");
     assert!(output.status.success(), "isolated OpenSSH acceptance failed with {}", output.status);
-    assert!(std::str::from_utf8(&output.stdout).unwrap().contains("Verified SSH and SFTP"));
+    assert!(
+        std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .contains("Verified established SSH, new SSH and SFTP")
+    );
 }
 
 async fn assert_scoped_audit(f: &Fixture, org: Uuid, revision: Uuid) {
@@ -307,7 +471,8 @@ async fn sqlite_deployed_issuer_governs_team_certificates() {
     let directory = directory();
     let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("owned SQLite");
     let f = Fixture::start(AuthBackend::Sqlite(Arc::new(store)), directory).await;
-    exercise(&f, &issuer, &governance, &issuer.sqlite_member_login, &governance.sqlite).await;
+    exercise(&f, &issuer, &governance, [&governance.primary.sqlite, &governance.secondary.sqlite])
+        .await;
     f.close().await;
 }
 
@@ -319,7 +484,13 @@ async fn postgres_deployed_issuer_governs_team_certificates() {
     let governance = GovernanceFixture::load();
     let (store, admin, schema, _) = crate::account_entry::tests::postgres_fixture().await;
     let f = Fixture::start(AuthBackend::Postgres(Arc::new(store)), directory()).await;
-    exercise(&f, &issuer, &governance, &issuer.postgres_member_login, &governance.postgres).await;
+    exercise(
+        &f,
+        &issuer,
+        &governance,
+        [&governance.primary.postgres, &governance.secondary.postgres],
+    )
+    .await;
     f.close().await;
     crate::account_entry::tests::postgres_cleanup(admin, schema).await;
 }

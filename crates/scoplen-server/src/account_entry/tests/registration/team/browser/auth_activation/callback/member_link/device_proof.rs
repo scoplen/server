@@ -34,7 +34,7 @@ async fn issue(
 }
 
 pub(in super::super) struct CertificateCase {
-    org: Uuid,
+    pub(in super::super) org: Uuid,
     pub(in super::super) key: Uuid,
     pub(in super::super) request: CertificateIssuanceRequest,
     pub(in super::super) ca: scoplen_api::user_ca::UserCaResource,
