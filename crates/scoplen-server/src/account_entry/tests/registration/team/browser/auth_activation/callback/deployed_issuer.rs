@@ -178,6 +178,7 @@ async fn activation(
                 addresses: vec![fixture.allowed_address.clone()],
                 ca_certificate: Some(fixture.ca_certificate.clone()),
             }],
+            ..Default::default()
         },
     )
     .await;

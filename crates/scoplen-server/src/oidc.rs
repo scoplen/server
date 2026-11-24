@@ -14,7 +14,7 @@ pub use exchange::{DraftExchangeError, verify_claimed_draft_login};
 pub(crate) use exchange::{
     verify_claimed_activation, verify_claimed_device_proof, verify_claimed_member_link,
 };
-pub use trust::{DiscoveryError, TrustedIssuer};
+pub use trust::{DiscoveryError, TrustedIssuer, TrustedServerPlane};
 
 /// Endpoints and issuer identification accepted for a single draft login attempt.
 pub struct ProviderMetadata {

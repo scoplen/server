@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Operator-controlled network and TLS admission for a draft login provider.
+//! Operator-controlled network and TLS admission for identity and governance providers.
 
 use std::{io, net::IpAddr, sync::Arc, time::Duration};
 
 use ipnet::IpNet;
 use reqwest::{Certificate, Client, RequestBuilder, StatusCode, dns, header};
 use scoplen_api::auth_connection_draft::validate_issuer;
+use scoplen_control::governance::{GovernanceClient, validate_origin};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
-use crate::EnterpriseIdentitySettings;
+use crate::{
+    EnterpriseIdentitySettings,
+    config::{IssuerCa, networks, read_ca},
+};
 
 use super::{ProviderMetadata, https_url, parse_discovery};
 
@@ -58,39 +62,11 @@ impl TrustedIssuer {
         }
         validate_issuer(issuer).map_err(|_| DiscoveryError::InvalidTrust)?;
         let url = Url::parse(issuer).map_err(|_| DiscoveryError::InvalidTrust)?;
-        let networks = selected.networks().map_err(|()| DiscoveryError::InvalidTrust)?;
-        // HTTP connectors bypass DNS for IP literals.
-        let literal = match url.host() {
-            Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-            Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-            _ => None,
-        };
-        if literal.is_some_and(|ip| !allows(&networks, ip)) {
-            return Err(DiscoveryError::Unavailable);
-        }
-        let ca = selected.read_ca().map_err(|()| DiscoveryError::InvalidTrust)?;
+        let networks = networks(&selected.addresses).map_err(|()| DiscoveryError::InvalidTrust)?;
+        let ca = read_ca(selected.ca_certificate.as_deref())
+            .map_err(|()| DiscoveryError::InvalidTrust)?;
         let fingerprint = fingerprint(issuer, &networks, ca.as_ref().map(|ca| ca.pem.as_slice()));
-        let mut builder = Client::builder()
-            .tls_backend_rustls()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            .retry(reqwest::retry::never())
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .dns_resolver(Arc::new(AdmittedResolver(networks.into())));
-        if let Some(ca) = ca {
-            let certificates = ca.certificates.iter().map(|der| Certificate::from_der(der));
-            let certificates: Result<Vec<_>, _> = certificates.collect();
-            builder =
-                builder.tls_certs_merge(certificates.map_err(|_| DiscoveryError::InvalidTrust)?);
-        }
-        let client = builder.build().map_err(|_| DiscoveryError::InvalidTrust)?;
+        let client = admitted_client(&url, networks, ca)?;
         Ok(Self { issuer: issuer.to_owned(), url, fingerprint, client })
     }
 
@@ -118,6 +94,98 @@ impl TrustedIssuer {
     pub(super) fn pinned_endpoint(&self, endpoint: &str) -> Option<Url> {
         https_url(endpoint).filter(|url| url.origin() == self.url.origin() && url.query().is_none())
     }
+}
+
+/// Immutable transport admission for the authorization server plane of one exact login issuer.
+pub struct TrustedServerPlane {
+    origin: String,
+    fingerprint: [u8; 32],
+    client: Client,
+}
+
+impl TrustedServerPlane {
+    /// Build the current deployment trust snapshot without resolving or contacting the provider.
+    ///
+    /// # Errors
+    /// Rejects absent or invalid trust, including an unadmitted literal address.
+    pub fn from_settings(
+        settings: &EnterpriseIdentitySettings,
+        issuer: &str,
+    ) -> Result<Self, DiscoveryError> {
+        let mut matching =
+            settings.trusted_server_planes.iter().filter(|item| item.issuer == issuer);
+        let selected = matching.next().ok_or(DiscoveryError::Untrusted)?;
+        if matching.next().is_some() {
+            return Err(DiscoveryError::InvalidTrust);
+        }
+        validate_issuer(issuer).map_err(|_| DiscoveryError::InvalidTrust)?;
+        validate_origin(&selected.origin).map_err(|_| DiscoveryError::InvalidTrust)?;
+        let url = Url::parse(&selected.origin).map_err(|_| DiscoveryError::InvalidTrust)?;
+        let networks = networks(&selected.addresses).map_err(|()| DiscoveryError::InvalidTrust)?;
+        let ca = read_ca(selected.ca_certificate.as_deref())
+            .map_err(|()| DiscoveryError::InvalidTrust)?;
+        let mut hash = Sha256::new();
+        hash.update(b"scoplen/auth-trusted-server-plane/v1\0");
+        hash.update((issuer.len() as u64).to_be_bytes());
+        hash.update(issuer);
+        hash.update(fingerprint(
+            &selected.origin,
+            &networks,
+            ca.as_ref().map(|ca| ca.pem.as_slice()),
+        ));
+        let client = admitted_client(&url, networks, ca)?;
+        Ok(Self { origin: selected.origin.clone(), fingerprint: hash.finalize().into(), client })
+    }
+
+    /// Fingerprint for rechecking the selected issuer, destination and trust material.
+    #[must_use]
+    pub const fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+
+    /// Bind a dedicated key to this admitted transport and its fixed origin.
+    ///
+    /// # Errors
+    /// Rejects an invalid key before performing any network activity.
+    pub fn governance_client(&self, key: &str) -> Result<GovernanceClient, &'static str> {
+        GovernanceClient::new(self.client.clone(), &self.origin, key)
+    }
+}
+
+fn admitted_client(
+    url: &Url,
+    networks: Vec<IpNet>,
+    ca: Option<IssuerCa>,
+) -> Result<Client, DiscoveryError> {
+    // HTTP connectors bypass DNS for IP literals.
+    let literal = match url.host() {
+        Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+        _ => None,
+    };
+    if literal.is_some_and(|ip| !allows(&networks, ip)) {
+        return Err(DiscoveryError::Unavailable);
+    }
+    let mut builder = Client::builder()
+        .tls_backend_rustls()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .retry(reqwest::retry::never())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .dns_resolver(Arc::new(AdmittedResolver(networks.into())));
+    if let Some(ca) = ca {
+        let certificates = ca.certificates.iter().map(|der| Certificate::from_der(der));
+        let certificates: Result<Vec<_>, _> = certificates.collect();
+        builder = builder.tls_certs_merge(certificates.map_err(|_| DiscoveryError::InvalidTrust)?);
+    }
+    builder.build().map_err(|_| DiscoveryError::InvalidTrust)
 }
 
 pub(super) async fn read_json(

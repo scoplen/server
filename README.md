@@ -538,6 +538,12 @@ to check these settings locally. The browser test still requires the server-side
 exchange and callback. Server application logs omit HTTP and TLS wire traces, including
 when trace-level logging is enabled.
 
+For an optional governance deployment, admit the authorization server plane in a separate
+`[[enterprise_identity.trusted_server_planes]]` entry. Set `issuer` to the exact reviewed
+login issuer, `origin` to its canonical HTTPS server-plane origin without a trailing
+slash, `addresses` to the allowed CIDRs, and `ca_certificate` to a PEM file if required.
+Run `spl-server --validate-config` on the same settings used by all API replicas.
+
 API clients use `/api/v1/orgs/{org}/auth-connection-draft`. Use a Device or Account-browser session with
 `auth-drafts:manage` and a fresh DPoP proof. Current Organization policy must permit the
 operation. A browser mutation also needs the deployment's trusted Origin.

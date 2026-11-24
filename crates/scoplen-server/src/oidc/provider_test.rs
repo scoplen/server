@@ -176,6 +176,7 @@ impl Provider {
                 addresses: vec!["127.0.0.1/32".into()],
                 ca_certificate: Some(ca_file),
             }],
+            ..Default::default()
         };
         Self { directory, server, requests, original_ca, include_auth_time, settings, issuer }
     }

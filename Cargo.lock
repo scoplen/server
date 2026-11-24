@@ -4446,6 +4446,7 @@ dependencies = [
  "rustls-pemfile",
  "scoplen-api",
  "scoplen-audit",
+ "scoplen-control",
  "scoplen-crypto",
  "scoplen-identity",
  "scoplen-model",
