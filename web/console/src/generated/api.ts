@@ -1,4 +1,4 @@
-// Source: https://raw.githubusercontent.com/scoplen/proto/2c4ff90a3685fa08aff8ae90d7cf0bc5b0ded224/crates/scoplen-api/openapi/types.ts
+// Source: https://raw.githubusercontent.com/scoplen/proto/c1c935d78318ce2ce62c05b6a0a448e98d852cae/crates/scoplen-api/openapi/types.ts
 // SPDX-License-Identifier: Apache-2.0
 // Generated from v1.yaml by the Scoplen OpenAPI generator.
 

@@ -38,6 +38,7 @@ pub mod group_policy;
 pub mod inventory;
 pub mod member_link;
 mod name;
+pub mod shared_vault;
 mod team;
 pub mod user_ca;
 

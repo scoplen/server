@@ -191,7 +191,7 @@ macro_rules! teams {
                 Ok(row.try_get::<Option<i64>,_>("dissolved_at_ms")?.is_none())
             }
 
-            async fn lock_team(tx: &mut Transaction<'_,$db>, organization:Uuid) -> Result<(),OrganizationStoreError> {
+            pub(super) async fn lock_team(tx: &mut Transaction<'_,$db>, organization:Uuid) -> Result<(),OrganizationStoreError> {
                 if Self::lock_team_row(tx,organization).await? {Ok(())} else {Err(OrganizationStoreError::NotFound)}
             }
 

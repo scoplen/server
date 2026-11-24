@@ -7,6 +7,10 @@ use std::{
 };
 
 use ed25519_dalek::{Signer, SigningKey};
+use scoplen_crypto::{
+    Ed25519SigningKey, PrimitiveError, SharedVaultAuthorityContext, SharedVaultAuthorityReceipt,
+    SharedVaultKeyWrap,
+};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -105,6 +109,20 @@ impl LocalAuditSigner {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Attest to an authenticated Shared vault wrap at its Organization audit sequence.
+    ///
+    /// # Errors
+    /// Rejects invalid context, sequence or author signature.
+    pub(crate) fn issue_shared_vault_authority(
+        &self,
+        context: &SharedVaultAuthorityContext,
+        wrap: &SharedVaultKeyWrap,
+        sequence: u64,
+    ) -> Result<SharedVaultAuthorityReceipt, PrimitiveError> {
+        let key = Ed25519SigningKey::from_bytes(self.seed.as_slice())?;
+        SharedVaultAuthorityReceipt::issue(context, wrap, sequence, &key)
     }
 }
 
