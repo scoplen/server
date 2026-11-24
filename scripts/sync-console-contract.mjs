@@ -2,7 +2,7 @@
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const revision = "eb5857e8e2d3d7cfbdc7bb972890531828bd06e5";
+export const revision = "1718816d0443532870f61d3e779ad42d00a47c23";
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
