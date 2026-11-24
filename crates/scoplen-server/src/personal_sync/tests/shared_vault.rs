@@ -9,9 +9,9 @@ use scoplen_api::{
     sync::{
         SyncAckRequest, SyncAddVaultMemberRequest, SyncAddVaultMemberResponse, SyncChangesResponse,
         SyncCreateVaultRequest, SyncCreateVaultResponse, SyncPublishVaultEpochRequest,
-        SyncPublishVaultEpochResponse, SyncSharedVaultKeyDelivery, SyncVaultEpochWrap,
-        SyncVaultKey, SyncVaultRecipient, SyncVaultRecipientsResponse, SyncVersionsResponse,
-        VaultKind,
+        SyncPublishVaultEpochResponse, SyncSharedObjectAuthor, SyncSharedVaultKeyDelivery,
+        SyncVaultEpochWrap, SyncVaultKey, SyncVaultRecipient, SyncVaultRecipientsResponse,
+        SyncVersionsResponse, VaultKind,
     },
     team::{
         TeamAcceptanceReceipt, TeamInvitationAcceptRequest, TeamInvitationCreateRequest,
@@ -21,9 +21,9 @@ use scoplen_api::{
 };
 use scoplen_crypto::{
     AccountKemKeyPair, AccountKemKeyWrap, PasswordArkWrap, PasswordBootstrapContext,
-    PasswordSecrets, SecretBytes, SecretVec, SharedVaultAuthorityContext, SharedVaultKeyWrap,
-    SharedVaultWrapContext, SharedVaultWrapOperation, SharedVaultWrapParty, TeamInvitationPassword,
-    VaultKey,
+    PasswordSecrets, SecretBytes, SecretVec, SharedObjectAuthorityContext,
+    SharedVaultAuthorityContext, SharedVaultKeyWrap, SharedVaultWrapContext,
+    SharedVaultWrapOperation, SharedVaultWrapParty, TeamInvitationPassword, VaultKey,
 };
 use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
 use scoplen_store::organizations::OrganizationStoreError;
@@ -605,8 +605,30 @@ macro_rules! candidate {
         let changes_path = format!("/sync/v1/vaults/{vault}/changes?after=0&limit=10");
         let snapshot_path = format!("/sync/v1/vaults/{vault}/snapshot?after=0&limit=10");
         let history_path = format!("{objects_path}/{}/versions", credential.id);
+        let author_path = format!("{history_path}/1/author");
         let ack_path = format!("/sync/v1/vaults/{vault}/ack");
         let write = shared_write(vault, device, 1, &key, &credential, None);
+        let reject_evidence = if stringify!($backend) == "Postgres" {
+            "CREATE FUNCTION reject_author_evidence() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'owned fixture failure'; END; $$;
+             CREATE TRIGGER reject_author_evidence BEFORE INSERT ON organization_shared_object_author_evidence
+                 FOR EACH ROW EXECUTE FUNCTION reject_author_evidence();"
+        } else {
+            "CREATE TRIGGER reject_author_evidence BEFORE INSERT ON organization_shared_object_author_evidence
+                 BEGIN SELECT RAISE(ABORT,'owned fixture failure'); END;"
+        };
+        sqlx::raw_sql(reject_evidence).execute(store.pool()).await.expect("reject author evidence");
+        problem(&device_request(address, &foreign, "POST", &objects_path, &write).await,
+            503, "sync.storage_unavailable");
+        let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_object_versions WHERE vault_id=$1")
+            .bind(vault.as_bytes().as_slice()).fetch_one(store.pool()).await.expect("rolled back version");
+        assert_eq!(versions, 0);
+        problem(&device_request(address, &foreign, "GET", &author_path, &[]).await,
+            404, "sync.object_not_found");
+        let remove_trigger = if stringify!($backend) == "Postgres" {
+            "DROP TRIGGER reject_author_evidence ON organization_shared_object_author_evidence; DROP FUNCTION reject_author_evidence();"
+        } else { "DROP TRIGGER reject_author_evidence;" };
+        sqlx::raw_sql(remove_trigger).execute(store.pool()).await.expect("restore proof writes");
         let wrote = device_request(address, &foreign, "POST", &objects_path, &write).await;
         assert_eq!(wrote.status, 200);
         assert_eq!(SyncWriteBatchResponse::from_cbor(&wrote.body).expect("assignment").assignments[0].seq, 1);
@@ -614,9 +636,37 @@ macro_rules! candidate {
         assert_eq!(snapshot.status, 200);
         let snapshot = SyncSnapshotResponse::from_cbor(&snapshot.body).expect("shared snapshot");
         assert_eq!(snapshot.objects[0].signer_device_id, Some(device));
-        let decrypted = ObjectEnvelope::decode(&snapshot.objects[0].payload).expect("shared ciphertext")
-            .decrypt(vault, credential.id, &opened, &device_key().public_key_sec1()).expect("recipient opens credential");
+        let evidence = device_request(address, &foreign, "GET", &author_path, &[]).await;
+        assert_eq!(evidence.status, 200);
+        assert!(evidence.headers.contains("cache-control: no-store"));
+        let proof = SyncSharedObjectAuthor::from_cbor(&evidence.body).expect("historical writer proof");
+        assert_eq!(proof.writer_membership, organization.membership.id);
+        assert_eq!(proof.writer_account_signing_key, author.signing_key);
+        assert_eq!(proof.device_certificate.encode().expect("canonical certificate"), creator.device_certificate);
+        let author_context = SharedObjectAuthorityContext {
+            organization: organization.id, vault, object: credential.id, sequence: 1,
+            epoch: 1, tombstone: false, writer_account: account,
+            writer_membership: proof.writer_membership, writer_admission: proof.writer_admission,
+            writer_device: device,
+        };
+        let decrypted = proof.authority_receipt.open(
+            author_context, &author.signing_key, &proof.device_certificate, &snapshot.objects[0].payload,
+            &trusted_audit, &opened,
+        ).expect("recipient opens credential using historical proof");
         assert_eq!(decrypted, credential);
+        let mut corrupted = proof.authority_receipt.encode();
+        corrupted[64] ^= 1;
+        let replace_receipt = "UPDATE organization_shared_object_author_evidence SET authority_receipt=$1
+            WHERE vault_id=$2 AND object_id=$3 AND sequence=1";
+        sqlx::query(replace_receipt).bind(corrupted.as_slice()).bind(vault.as_bytes().as_slice())
+            .bind(credential.id.as_bytes().as_slice()).execute(store.pool()).await.expect("corrupt fixture proof");
+        problem(&device_request(address, &foreign, "GET", &author_path, &[]).await,
+            503, "sync.storage_unavailable");
+        sqlx::query(replace_receipt).bind(proof.authority_receipt.encode().as_slice()).bind(vault.as_bytes().as_slice())
+            .bind(credential.id.as_bytes().as_slice()).execute(store.pool()).await.expect("restore fixture proof");
+        let noncanonical = format!("{history_path}/01/author");
+        problem(&device_request(address, &foreign, "GET", &noncanonical, &[]).await,
+            400, "sync.invalid_request");
         let history = device_request(address, &foreign, "GET", &history_path, &[]).await;
         assert_eq!(history.status, 200);
         assert_eq!(SyncVersionsResponse::from_cbor(&history.body).expect("shared history").versions.len(), 1);
@@ -704,6 +754,11 @@ macro_rules! candidate {
             let retained = ObjectEnvelope::decode(&preserved.objects[0].payload).expect("retained ciphertext")
                 .decrypt(vault, credential.id, &key, &device_key().public_key_sec1()).expect("retained key opens the credential");
             assert_eq!(retained, credential);
+            let historical = device_request(address, &foreign, "GET", &author_path, &[]).await;
+            assert_eq!(historical.status, 200);
+            assert_eq!(historical.body, evidence.body);
+            problem(&device_request(address, &token, "GET", &author_path, &[]).await,
+                404, "sync.object_not_found");
             let keys = device_request(address, &foreign, "GET", &keys_path, &[]).await;
             assert_eq!(keys.status, 200);
             let keys = SyncSharedVaultKeyDelivery::from_cbor(&keys.body).expect("retained key history");
@@ -740,7 +795,7 @@ macro_rules! candidate {
             Err(OrganizationStoreError::NotFound));
         let revoked = device_request(address, &foreign, "GET", &keys_path, &[]).await;
         problem(&revoked, 404, "sync.object_not_found");
-        for path in [&changes_path, &snapshot_path, &history_path] {
+        for path in [&changes_path, &snapshot_path, &history_path, &author_path] {
             let revoked = device_request(address, &foreign, "GET", path, &[]).await;
             problem(&revoked, 404, "sync.object_not_found");
         }

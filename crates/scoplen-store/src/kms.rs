@@ -8,7 +8,8 @@ use std::{
 
 use ed25519_dalek::{Signer, SigningKey};
 use scoplen_crypto::{
-    Ed25519SigningKey, PrimitiveError, SharedVaultAuthorityContext, SharedVaultAuthorityReceipt,
+    DeviceCertificate, Ed25519SigningKey, PrimitiveError, SharedObjectAuthorityContext,
+    SharedObjectAuthorityReceipt, SharedVaultAuthorityContext, SharedVaultAuthorityReceipt,
     SharedVaultKeyWrap,
 };
 use thiserror::Error;
@@ -123,6 +124,17 @@ impl LocalAuditSigner {
     ) -> Result<SharedVaultAuthorityReceipt, PrimitiveError> {
         let key = Ed25519SigningKey::from_bytes(self.seed.as_slice())?;
         SharedVaultAuthorityReceipt::issue(context, wrap, sequence, &key)
+    }
+
+    pub(crate) fn issue_shared_object_author(
+        &self,
+        context: SharedObjectAuthorityContext,
+        root: &[u8; 32],
+        certificate: &DeviceCertificate,
+        envelope: &[u8],
+    ) -> Result<SharedObjectAuthorityReceipt, PrimitiveError> {
+        let key = Ed25519SigningKey::from_bytes(self.seed.as_slice())?;
+        SharedObjectAuthorityReceipt::issue(context, root, certificate, envelope, &key)
     }
 }
 

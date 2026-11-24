@@ -628,6 +628,11 @@ fn operation_for(method: &Method, uri: &Uri) -> Option<DeviceAccessOperation> {
         {
             "/sync/v1/vaults/{vault}/objects/{object}/versions"
         }
+        ["", "sync", "v1", "vaults", vault, "objects", object, "versions", _, "author"]
+            if canonical_id(vault) && canonical_id(object) =>
+        {
+            "/sync/v1/vaults/{vault}/objects/{object}/versions/{sequence}/author"
+        }
         _ => return None,
     };
     DeviceAccessOperation::from_route(method.as_str(), template)

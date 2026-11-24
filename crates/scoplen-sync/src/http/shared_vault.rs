@@ -18,6 +18,7 @@ use scoplen_api::sync::{
 };
 use scoplen_store::{
     device_authentication::CurrentPrincipal,
+    kms::AuditCheckpointSigner,
     organizations::{
         OrganizationStoreError as StoreError,
         shared_vault::{SharedVaultAdmissionError, SharedVaultCreateError, SharedVaultEpochError},
@@ -252,6 +253,52 @@ pub(super) async fn read_keys(
     };
     let body = delivery.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(instance))?;
     Ok(Some(cbor_response(body)))
+}
+
+pub(super) async fn object_author<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    Path((vault, object, sequence)): Path<(String, String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let vault = parse_uuid(&vault, "vault", &instance)?;
+    let object = parse_uuid(&object, "object", &instance)?;
+    let version = sequence
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0 && value.to_string() == sequence)
+        .ok_or_else(|| {
+            SyncHttpError::invalid(&instance, "Sequence must be a canonical positive decimal.")
+        })?;
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    require_bodyless(&uri, body, &instance).await?;
+    let audit = state
+        .shared_vault_signer
+        .as_deref()
+        .ok_or_else(|| SyncHttpError::invalid_stored_response(&instance))?
+        .verification_key();
+    let proof = state
+        .store
+        .read_shared_object_author(
+            vault,
+            object,
+            version,
+            storage::SharedVaultAccess { device: &device, expires_at },
+            &audit,
+            state.read_body_limits.0,
+        )
+        .await
+        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
+    Ok(cbor_response(
+        proof.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
+    ))
 }
 
 pub(super) async fn recipient_roster<A: SyncAuthenticator>(
