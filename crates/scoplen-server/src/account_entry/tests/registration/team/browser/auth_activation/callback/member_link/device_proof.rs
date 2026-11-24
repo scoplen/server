@@ -2,11 +2,80 @@
 
 use scoplen_api::{
     auth_device_proof::{DeviceProofAttempt, DeviceProofStarted, ProofDevicePage},
+    certificate::{CertificateIssuanceRequest, CertificateTargets},
+    inventory::InventoryType,
     member_link::LinkConnection,
     organization::OrganizationListQuery,
 };
 
 use super::*;
+use crate::account_entry::tests::registration::{
+    admission::admit_test_device,
+    team::inventory::{create_asset, user_ca},
+};
+
+async fn issue(
+    tls: &TlsFixture,
+    key: &scoplen_crypto::P256SigningKey,
+    token: &str,
+    org: Uuid,
+    operation: Uuid,
+    request: &CertificateIssuanceRequest,
+) -> Reply {
+    tls.send(
+        TlsFixture::signed(key, token, "POST", &format!("/api/v1/orgs/{org}/certificates"))
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", operation.to_string())
+            .body(Body::from(request.to_json().unwrap()))
+            .unwrap(),
+    )
+    .await
+}
+
+struct CertificateCase {
+    org: Uuid,
+    key: Uuid,
+    request: CertificateIssuanceRequest,
+    ca: scoplen_api::user_ca::UserCaResource,
+}
+
+impl CertificateCase {
+    async fn setup(f: &Fixture, owner: &Actor, org: Uuid, requires_sso: bool) -> Self {
+        let ca = user_ca::provision(f, owner, org).await;
+        let host = create_asset(
+            f,
+            owner,
+            org,
+            InventoryType::Host,
+            serde_json::json!({"name":"SSH host","address":"ssh.example.test"}),
+        )
+        .await;
+        if requires_sso {
+            user_ca::add_policy(f, owner, org,
+                r#"forbid(principal, action == Action::"connect", resource) when {
+                    !(context has sso_age_seconds) || (context has sso_age_seconds && context.sso_age_seconds > 300)
+                };"#).await;
+        }
+        Self {
+            org,
+            key: Uuid::now_v7(),
+            request: user_ca::request(CertificateTargets::Hosts(vec![host.id]), 120),
+            ca,
+        }
+    }
+
+    async fn issue(&self, tls: &TlsFixture, actor: &Actor) -> Reply {
+        issue(
+            tls,
+            &actor.registration.device,
+            &actor.token.access_token,
+            self.org,
+            self.key,
+            &self.request,
+        )
+        .await
+    }
+}
 
 struct ProofRequest {
     membership: LinkMembership,
@@ -125,6 +194,9 @@ async fn device_proof_lifecycle(f: &Fixture) {
         "organization.not_found",
         false,
     );
+    let certificate = CertificateCase::setup(f, &owner, org.id, true).await;
+    certificate.issue(&tls, &owner).await.problem(403, "policy.denied", false);
+    let (second_key, second_token) = admit_test_device(f.address, &owner.registration).await;
 
     let (unverified, path) = request.complete(&tls, &browser, &other, &provider).await;
     let failed = send(&tls, &browser, "GET", &path, &[], &[]).await;
@@ -145,6 +217,16 @@ async fn device_proof_lifecycle(f: &Fixture) {
     assert_eq!(verified.attempt.status, DraftLoginStatus::Verified);
     assert!(verified.proof_expires_at.is_some());
     assert_eq!(f.count("SELECT count(*) FROM organization_auth_device_proofs").await, 1);
+    issue(&tls, &second_key, &second_token, org.id, Uuid::now_v7(), &certificate.request)
+        .await
+        .problem(403, "policy.denied", false);
+    let issued = user_ca::issued(&certificate.issue(&tls, &owner).await);
+    user_ca::verify(&issued, &certificate.request, &certificate.ca, &owner, org.id, 1);
+    assert_eq!(user_ca::issued(&certificate.issue(&tls, &owner).await), issued);
+    let untrusted = TlsFixture::start(f).await;
+    certificate.issue(&untrusted, &owner).await.problem(403, "policy.denied", false);
+    f.execute("UPDATE organization_auth_device_proofs SET authenticated_at_ms=authenticated_at_ms-1000,expires_at_ms=expires_at_ms-1000").await;
+    certificate.issue(&tls, &owner).await.problem(503, "organization.storage_unavailable", true);
     assert_eq!(
         f.count(
             "SELECT count(*) FROM organization_auth_device_attempts WHERE verifier IS NOT NULL"
@@ -173,6 +255,12 @@ async fn device_proof_lifecycle(f: &Fixture) {
         false,
     );
     assert_eq!(f.count("SELECT count(*) FROM organization_auth_device_proofs").await, 0);
+    certificate.issue(&tls, &owner).await.problem(403, "policy.denied", false);
+    assert_eq!(f.count("SELECT count(*) FROM organization_user_certificates").await, 1);
+    let native_org = create_team(f, &owner).await;
+    let native = CertificateCase::setup(f, &owner, native_org.id, false).await;
+    let issued = user_ca::issued(&native.issue(&untrusted, &owner).await);
+    user_ca::verify(&issued, &native.request, &native.ca, &owner, native_org.id, 1);
     assert_eq!(current_team(f, &owner, org.id).await.membership.id, membership.membership_id);
     provider.close().await;
 }

@@ -24,7 +24,7 @@ fn ca(reply: &Reply, status: u16) -> UserCaResource {
     .expect("shared CA Resource")
 }
 
-fn issued(reply: &Reply) -> CertificateIssuanceResponse {
+pub(in super::super) fn issued(reply: &Reply) -> CertificateIssuanceResponse {
     assert_eq!(reply.status, 201, "{}", String::from_utf8_lossy(&reply.body));
     reply.private();
     CertificateIssuanceResponse::from_http_json(
@@ -36,14 +36,17 @@ fn issued(reply: &Reply) -> CertificateIssuanceResponse {
     .expect("shared certificate Resource")
 }
 
-fn request(targets: CertificateTargets, ttl: u32) -> CertificateIssuanceRequest {
+pub(in super::super) fn request(
+    targets: CertificateTargets,
+    ttl: u32,
+) -> CertificateIssuanceRequest {
     let public = PublicKey::new(Ed25519Keypair::from_seed(&[9; 32]).public.into(), "")
         .to_openssh()
         .expect("subject public key");
     CertificateIssuanceRequest::new(public, targets, "deploy", ttl).expect("shared request")
 }
 
-async fn provision(f: &Fixture, owner: &Actor, org: Uuid) -> UserCaResource {
+pub(in super::super) async fn provision(f: &Fixture, owner: &Actor, org: Uuid) -> UserCaResource {
     let request = UserCaCreateRequest { id: Uuid::now_v7() }.to_json().expect("CA request");
     ca(
         &call(
@@ -77,7 +80,12 @@ async fn sign(
     .await
 }
 
-async fn add_policy(f: &Fixture, owner: &Actor, org: Uuid, source: &str) -> PolicyResource {
+pub(in super::super) async fn add_policy(
+    f: &Fixture,
+    owner: &Actor,
+    org: Uuid,
+    source: &str,
+) -> PolicyResource {
     policy(
         &call(
             f,
@@ -112,7 +120,7 @@ async fn rule(
     add_policy(f, owner, org, &source).await
 }
 
-fn verify(
+pub(in super::super) fn verify(
     response: &CertificateIssuanceResponse,
     request: &CertificateIssuanceRequest,
     trust: &UserCaResource,

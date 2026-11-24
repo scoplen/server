@@ -10,7 +10,7 @@ use scoplen_api::{
         DeviceProofAttempt, DeviceProofStarted, ProofDevice, ProofDevicePage, proof_expiry,
     },
     member_link::LinkAttempt,
-    organization::OrganizationListQuery,
+    organization::{OrganizationListQuery, OrganizationResource},
 };
 use scoplen_crypto::{DeviceCertificate, SecretBytes, SecretVec};
 
@@ -46,33 +46,26 @@ struct Binding {
 }
 
 impl Binding {
-    fn aad(self, purpose: &[u8], usage: u8) -> Vec<u8> {
-        let mut value = purpose.to_vec();
-        value.push(usage);
-        for id in [
+    fn ids(self) -> [Uuid; 6] {
+        [
             self.writer.member.organization_id,
             self.writer.member.membership_id,
             self.writer.account,
             self.device,
             self.link,
             self.revision,
-        ] {
-            value.extend_from_slice(id.as_bytes());
-        }
-        value.extend_from_slice(&self.writer.generation.to_be_bytes());
-        value
+        ]
     }
 
     fn verifier_aad(self, id: Uuid, usage: u8) -> Vec<u8> {
-        let mut context = self.aad(b"spl-device-proof-verifier\0v1\0", usage);
+        let mut context = proof_aad(
+            b"spl-device-proof-verifier\0v1\0",
+            self.ids(),
+            self.writer.generation,
+            usage,
+        );
         context.extend_from_slice(self.writer.family.as_bytes());
         context.extend_from_slice(id.as_bytes());
-        context
-    }
-
-    fn subject_aad(self, authenticated_at: i64, usage: u8) -> Vec<u8> {
-        let mut context = self.aad(b"spl-device-proof-subject\0v1\0", usage);
-        context.extend_from_slice(&authenticated_at.to_be_bytes());
         context
     }
 
@@ -91,6 +84,41 @@ impl Binding {
             "outcome": outcome, "reason": reason,
         }))
         .map_err(|_| Error::StorageUnavailable)
+    }
+}
+
+fn proof_aad(purpose: &[u8], ids: [Uuid; 6], generation: i64, usage: u8) -> Vec<u8> {
+    let mut context = purpose.to_vec();
+    context.push(usage);
+    for id in ids {
+        context.extend_from_slice(id.as_bytes());
+    }
+    context.extend_from_slice(&generation.to_be_bytes());
+    context
+}
+
+fn subject_aad(ids: [Uuid; 6], generation: i64, authenticated_at: i64, usage: u8) -> Vec<u8> {
+    let mut context = proof_aad(b"spl-device-proof-subject\0v1\0", ids, generation, usage);
+    context.extend_from_slice(&authenticated_at.to_be_bytes());
+    context
+}
+
+/// Device evidence authenticated under the current local issuance transaction.
+pub(in crate::organizations) struct DeviceSignIn {
+    pub authenticated_at_ms: i64,
+    expires_at_ms: i64,
+    issuer: String,
+    fingerprint: [u8; 32],
+}
+
+impl DeviceSignIn {
+    pub(in crate::organizations) fn is_current(
+        &self,
+        now: i64,
+        trust: &impl Fn(&str) -> Option<[u8; 32]>,
+    ) -> bool {
+        (self.authenticated_at_ms..self.expires_at_ms).contains(&now)
+            && trust(&self.issuer) == Some(self.fingerprint)
     }
 }
 
@@ -155,6 +183,39 @@ struct ProofRow {
 macro_rules! device_proofs {
     ($store:ty,$db:ty,$begin:literal,$lock:ident,$actor:ident,$principal:ident,$audit:ident,$skip:literal) => {
         impl $store {
+            // The caller holds the current Account and Organization authority locks.
+            pub(in crate::organizations) async fn current_device_sign_in(
+                tx:&mut Transaction<'_,$db>, org:&OrganizationResource, device:Uuid, now:i64,
+                trust:&(impl Fn(&str)->Option<[u8;32]> + Sync), kms:&dyn KeyManagementService,
+            ) -> Result<Option<DeviceSignIn>,Error> {
+                let account=org.membership.account_id;
+                let member=org.membership.id;
+                let row=sqlx::query("SELECT p.authenticated_at_ms,p.expires_at_ms,p.link_generation,p.link_id,
+                        p.connection_revision,p.encrypted_subject,c.issuer,c.trust_fingerprint
+                    FROM organization_auth_device_proofs p
+                    JOIN organization_memberships m ON m.organization_id=p.organization_id AND m.id=p.membership_id
+                        AND m.account_id=p.account_id AND m.status='active' AND m.auth_link_generation=p.link_generation
+                    JOIN organization_auth_links l ON l.organization_id=p.organization_id AND l.membership_id=p.membership_id AND l.id=p.link_id
+                    JOIN organization_auth_connections c ON c.organization_id=p.organization_id AND c.revision=p.connection_revision AND c.status='active'
+                    WHERE p.organization_id=$1 AND p.membership_id=$2 AND p.account_id=$3 AND p.device_id=$4 AND p.expires_at_ms>$5")
+                    .bind(org.id.as_bytes().as_slice()).bind(member.as_bytes().as_slice()).bind(account.as_bytes().as_slice())
+                    .bind(device.as_bytes().as_slice()).bind(now).fetch_optional(&mut **tx).await?;
+                let Some(row)=row else { return Ok(None) };
+                let proof=DeviceSignIn {
+                    authenticated_at_ms:row.try_get("authenticated_at_ms")?,
+                    expires_at_ms:row.try_get("expires_at_ms")?,
+                    issuer:row.try_get("issuer")?,
+                    fingerprint:row.try_get::<Vec<u8>,_>("trust_fingerprint")?.try_into().map_err(|_|Error::StorageUnavailable)?,
+                };
+                if proof.authenticated_at_ms>now { return Err(Error::StorageUnavailable) }
+                if !proof.is_current(now,trust) { return Ok(None) }
+                let ids=[org.id,member,account,device,row_uuid(&row,"link_id")?,row_uuid(&row,"connection_revision")?];
+                let generation=row.try_get("link_generation")?;
+                auth_envelope::open(&row.try_get::<Vec<u8>,_>("encrypted_subject")?,1..=255,
+                    |usage|subject_aad(ids,generation,proof.authenticated_at_ms,usage),kms)?;
+                Ok(Some(proof))
+            }
+
             async fn proof_writer(tx: &mut Transaction<'_,$db>, session: &Session, org: Uuid, write: bool) -> Result<Writer,Error> {
                 $lock(tx, &session.account_id, write).await?;
                 $actor(tx, session, 0).await?;
@@ -432,7 +493,7 @@ macro_rules! device_proofs {
                 let candidate=Self::compare_link_subject(tx,org,&active.target,subject,kms).await?;
                 if SecretBytes::<32>::from_slice(&stored).ok_or(Error::StorageUnavailable)?
                     != SecretBytes::from_slice(candidate.as_bytes()).ok_or(Error::StorageUnavailable)? { return Ok(None); }
-                let sealed=auth_envelope::seal(subject.as_bytes(),|usage|binding.subject_aad(authenticated,usage),kms)?;
+                let sealed=auth_envelope::seal(subject.as_bytes(),|usage|subject_aad(binding.ids(),binding.writer.generation,authenticated,usage),kms)?;
                 let saved=sqlx::query("INSERT INTO organization_auth_device_proofs
                     (organization_id,membership_id,account_id,device_id,link_id,connection_revision,link_generation,encrypted_subject,authenticated_at_ms,expires_at_ms)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)

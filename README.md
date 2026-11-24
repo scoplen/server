@@ -505,8 +505,31 @@ while that sign-in remains eligible.
 Members can remove their association with **Unlink identity → Confirm removal**.
 A current Owner can open the active member in **Members**, check the named identity
 link, then choose **Withdraw member link → Confirm removal**. Removal leaves native
-membership and its access policy in place. Linked sign-in, externally governed access,
-and provider-driven offboarding require separate support.
+membership and its access policy in place and invalidates the withdrawn link's device
+sign-ins.
+
+After linking, use **Device sign-in → Show enrolled devices** in the same settings.
+Select the device that will request SSH certificates and start from a fresh Scoplen
+password sign-in. Sign in at the provider in a separate tab, then check the result
+in the original tab. Each device requires its own proof. The result displays when
+the evidence expires.
+
+A team can require a recent verified sign-in when it issues a certificate for a Host.
+Add a Cedar rule scoped to the selected Host. For example, replace the example UUID
+with that Host's ID to require authentication within the last five minutes:
+
+```cedar
+forbid(principal, action == Action::"connect", resource == Host::"019a0000-0000-7000-8000-000000000001")
+when {
+    !(context has sso_age_seconds) ||
+    (context has sso_age_seconds && context.sso_age_seconds > 300)
+};
+```
+
+The restriction applies when requesting a certificate or recovering the original
+issuance result. Already issued certificates follow their existing expiry and
+revocation rules. Online Auth governance and provider-driven offboarding have separate
+setup and acceptance.
 
 Deployment operators can prepare `[[enterprise_identity.trusted_issuers]]` entries with
 the exact issuer, the approved IPv4 or IPv6 CIDRs, and an optional `ca_certificate` PEM

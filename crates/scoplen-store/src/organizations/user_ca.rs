@@ -184,7 +184,8 @@ macro_rules! user_ca {
             /// Denied/foreign targets disclose no certificate; unknown COMMIT supports only
             /// explicit original-key/body confirmation, which rechecks current authority.
             #[allow(clippy::too_many_arguments)]
-            pub async fn issue_organization_user_certificate(&self,expected:&CurrentPrincipal,expires_at:u64,origin:&str,org:Uuid,key:Uuid,request:&CertificateIssuanceRequest,source:IpAddr,kms:&dyn KeyManagementService)->Result<CertificateIssuanceResponse,Error> {
+            pub async fn issue_organization_user_certificate(&self,expected:&CurrentPrincipal,expires_at:u64,origin:&str,org:Uuid,key:Uuid,request:&CertificateIssuanceRequest,source:IpAddr,kms:&dyn KeyManagementService,
+                trust:impl Fn(&str)->Option<[u8;32]> + Send + Sync)->Result<CertificateIssuanceResponse,Error> {
                 scoplen_model::validate_uuid_v7(key).map_err(|_|Error::InvalidRequest)?;
                 let canonical=request.to_json().map_err(|_|Error::InvalidRequest)?;
                 let digest=digest(origin,expected,org,"certificates",&canonical);
@@ -192,7 +193,9 @@ macro_rules! user_ca {
                 Self::activate_user_ca_krls(&mut tx).await?;
                 let (current,_,_,_)=Self::inventory_owner(&mut tx,expected,expires_at,org,true).await?;
                 let now=now_ms()?;
+                let sign_in=Self::current_device_sign_in(&mut tx,&current,Uuid::from_bytes(expected.device_id),now,&trust,kms).await?;
                 let mut graph=Self::inventory_graph(&mut tx,current,now).await?;
+                graph.sso_authenticated_at_ms=sign_in.as_ref().map(|proof|proof.authenticated_at_ms);
                 let authorization_not_after=Self::authorize_user_certificate_targets(&mut tx,&mut graph,expected,org,request,source).await?;
                 let row=sqlx::query("SELECT id,encrypted_seed,response_json,last_serial FROM organization_user_cas WHERE organization_id=$1")
                     .bind(org.as_bytes().as_slice()).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
@@ -219,6 +222,7 @@ macro_rules! user_ca {
                         if revoked_expiry.as_slice()!=expiry.to_be_bytes() {return Err(Error::StorageUnavailable);}
                         return Err(Error::CertificateRevoked);
                     }
+                    if let Some(proof)=&sign_in && !proof.is_current(now_ms()?,&trust) {return Err(Error::PermissionDenied);}
                     tx.commit().await?;return Ok(resource);
                 }
                 let unverified:i64=sqlx::query_scalar("SELECT COUNT(*) FROM organization_user_certificates WHERE organization_id=$1 AND authority_id=$2 AND valid_before IS NULL")
@@ -250,6 +254,7 @@ macro_rules! user_ca {
                 $audit(&mut tx,org.into_bytes(),&event,now).await.map_err(|_|Error::StorageUnavailable)?;
                 Self::append_user_ca_receipt(&mut tx,expected,org,key,now,&digest,&response).await?;
                 check_identity($principal(&mut tx,expected.device_id).await?,expected,expires_at)?;
+                if let Some(proof)=&sign_in && !proof.is_current(now_ms()?,&trust) {return Err(Error::PermissionDenied);}
                 tx.commit().await.map_err(|_|Error::CommitOutcomeUnknown)?;
                 Ok(resource)
             }

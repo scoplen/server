@@ -218,6 +218,7 @@ pub(super) struct Graph {
     entities: BTreeMap<(String, Uuid), Json>,
     now: i64,
     connect_observes_source_ip: bool,
+    pub(super) sso_authenticated_at_ms: Option<i64>,
 }
 impl Graph {
     pub(super) fn membership_id(&self) -> Uuid {
@@ -309,14 +310,16 @@ impl Graph {
         if self.connect_observes_source_ip {
             return Ok(ConnectAuthorization::Deny);
         }
-        let context = Context::from_json_value(
-            json!({"organization":entity_ref("Organization",self.organization.id),
+        let mut facts = json!({"organization":entity_ref("Organization",self.organization.id),
                 "membership":entity_ref("Membership",self.organization.membership.id),
                 "now":self.now.div_euclid(1000),"device":entity_ref("Device",device),
-                "remote_user":remote_user,"route_kind":"direct","source_ip":source.to_string()}),
-            None,
-        )
-        .map_err(|_| Error::StorageUnavailable)?;
+                "remote_user":remote_user,"route_kind":"direct","source_ip":source.to_string()});
+        if let Some(authenticated_at) = self.sso_authenticated_at_ms {
+            facts["sso_age_seconds"] =
+                (self.now.div_euclid(1_000) - authenticated_at.div_euclid(1_000)).into();
+        }
+        let context =
+            Context::from_json_value(facts, None).map_err(|_| Error::StorageUnavailable)?;
         let Some(grants) = grants else {
             return self.authorize_context("connect", "Host", host, context).map(|allowed| {
                 if allowed {
@@ -596,7 +599,7 @@ macro_rules! inventory {
                     policies.merge(&single,true).map_err(|_|Error::StorageUnavailable)?;
                 }
                 let authorizer=OrganizationAuthorizer::new(org,&policies).map_err(|_|Error::StorageUnavailable)?;
-                let mut graph=Graph{organization,authorizer,entities,now,connect_observes_source_ip};
+                let mut graph=Graph{organization,authorizer,entities,now,connect_observes_source_ip,sso_authenticated_at_ms:None};
                 for id in policy_objects {
                     match Self::inventory_object(tx,org,id).await {
                         Ok((object,_))=>Self::inventory_hydrate(tx,&mut graph,&object).await?,

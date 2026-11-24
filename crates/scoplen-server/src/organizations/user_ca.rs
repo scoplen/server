@@ -185,7 +185,8 @@ async fn handle(
         key,
         &request,
         peer.ip(),
-        state.kms.as_ref()
+        state.kms.as_ref(),
+        |issuer| super::auth_draft_login::fingerprint(&state, issuer)
     )) {
         Ok(value) => {
             let (Ok(body), Ok(etag)) = (value.to_json(), value.etag.parse()) else {
