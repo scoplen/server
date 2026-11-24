@@ -22,10 +22,25 @@ use crate::{
     PostgresStore, RelationalStore, SqliteStore,
     account_keys::AccountId,
     device_authentication::{
-        DeviceAuthenticationError, load_postgres_principal, load_sqlite_principal,
-        lock_postgres_account_key_state,
+        CurrentPrincipal, DeviceAuthenticationError, load_postgres_principal,
+        load_sqlite_principal, lock_postgres_account_key_state,
     },
 };
+
+/// The exact native Device proof validated at the sync HTTP boundary.
+#[derive(Clone, Copy)]
+pub struct SharedVaultAccess<'a> {
+    /// Enrolled Device and certificate binding at request authentication.
+    pub device: &'a CurrentPrincipal,
+    /// Access-token expiration checked again in the business transaction.
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Copy)]
+enum MutationAuthority<'a> {
+    Personal(&'a PersonalMutation<'a>),
+    Shared(SharedVaultAccess<'a>),
+}
 
 /// Maximum envelope size from the sync protocol's default limits.
 pub const MAX_ENVELOPE_BYTES: usize = 260 * 1024;
@@ -278,6 +293,15 @@ pub struct PurgeReport {
 /// Storage failures for sync operations.
 #[derive(Debug, Error)]
 pub enum SyncStoreError {
+    /// The native sync authentication no longer binds the active Device.
+    #[error("sync authentication is no longer current")]
+    AuthenticationRequired,
+    /// Shared object writes are fenced until a new epoch is published.
+    #[error("the shared vault requires a new key epoch")]
+    RotationRequired,
+    /// A Shared object envelope is malformed or its signature cannot be verified.
+    #[error("invalid shared object envelope")]
+    InvalidSharedEnvelope,
     /// The enrolled device or Personal vault owner changed before mutation committed.
     #[error("sync access is no longer authorized")]
     AccessDenied,
@@ -1163,7 +1187,27 @@ impl SqliteStore {
         authorization: &PersonalMutation<'_>,
         writes: &[ObjectWrite],
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
-        self.write_sync_batch_inner(vault_id, writes, Some(authorization)).await
+        self.write_sync_batch_inner(
+            vault_id,
+            writes,
+            Some(MutationAuthority::Personal(authorization)),
+        )
+        .await
+    }
+
+    /// Commit Shared object writes against the current admission, epoch and signer keys.
+    ///
+    /// # Errors
+    /// Rejects a revoked Device or admission, a pending rotation, an old epoch or invalid writes.
+    pub async fn write_shared_sync_batch(
+        &self,
+        vault_id: VaultId,
+        access: SharedVaultAccess<'_>,
+        writes: &[scoplen_api::sync::SyncWrite],
+    ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
+        let writes = prepare_shared_writes(writes)?;
+        self.write_sync_batch_inner(vault_id, &writes, Some(MutationAuthority::Shared(access)))
+            .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1171,13 +1215,20 @@ impl SqliteStore {
         &self,
         vault_id: VaultId,
         writes: &[ObjectWrite],
-        authorization: Option<&PersonalMutation<'_>>,
+        authorization: Option<MutationAuthority<'_>>,
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
         validate_batch(writes, self.sync_write_limits())?;
-        let mut transaction = self.pool().begin().await?;
+        let mut transaction = if matches!(authorization, Some(MutationAuthority::Shared(_))) {
+            self.pool().begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            self.pool().begin().await?
+        };
+        if let Some(MutationAuthority::Shared(access)) = authorization {
+            Self::authorize_shared_write_tx(&mut transaction, vault_id, access, writes).await?;
+        }
         lock_vault(&mut transaction, vault_id).await?;
         let (current_seq, _) = vault_state(&mut transaction, vault_id).await?;
-        if let Some(authorization) = authorization {
+        if let Some(MutationAuthority::Personal(authorization)) = authorization {
             let epoch =
                 check_sqlite_personal_mutation(&mut transaction, vault_id, authorization).await?;
             if writes.iter().any(|write| {
@@ -1305,6 +1356,9 @@ impl SqliteStore {
             .bind(vault_id.as_slice())
             .execute(&mut *transaction)
             .await?;
+        if let Some(MutationAuthority::Shared(access)) = authorization {
+            Self::recheck_shared_device_tx(&mut transaction, access).await?;
+        }
         transaction.commit().await.map_err(|_| SyncStoreError::CommitOutcomeUnknown)?;
         Ok(receipts)
     }
@@ -1441,8 +1495,32 @@ impl SqliteStore {
         authorization: &PersonalMutation<'_>,
         cursor: u64,
     ) -> Result<u64, SyncStoreError> {
-        self.ack_sync_cursor_inner(vault_id, authorization.device_id, cursor, Some(authorization))
-            .await
+        self.ack_sync_cursor_inner(
+            vault_id,
+            authorization.device_id,
+            cursor,
+            Some(MutationAuthority::Personal(authorization)),
+        )
+        .await
+    }
+
+    /// Advance a Shared cursor only for a current native admission.
+    ///
+    /// # Errors
+    /// Rejects a revoked Device or admission, invalid cursor or unavailable storage.
+    pub async fn ack_shared_sync_cursor(
+        &self,
+        vault_id: VaultId,
+        access: SharedVaultAccess<'_>,
+        cursor: u64,
+    ) -> Result<u64, SyncStoreError> {
+        self.ack_sync_cursor_inner(
+            vault_id,
+            access.device.device_id,
+            cursor,
+            Some(MutationAuthority::Shared(access)),
+        )
+        .await
     }
 
     async fn ack_sync_cursor_inner(
@@ -1450,12 +1528,19 @@ impl SqliteStore {
         vault_id: VaultId,
         device_id: DeviceId,
         cursor: u64,
-        authorization: Option<&PersonalMutation<'_>>,
+        authorization: Option<MutationAuthority<'_>>,
     ) -> Result<u64, SyncStoreError> {
-        let mut transaction = self.pool().begin().await?;
+        let mut transaction = if matches!(authorization, Some(MutationAuthority::Shared(_))) {
+            self.pool().begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            self.pool().begin().await?
+        };
+        if let Some(MutationAuthority::Shared(access)) = authorization {
+            Self::authorize_shared_data_tx(&mut transaction, vault_id, access).await?;
+        }
         lock_vault(&mut transaction, vault_id).await?;
         let (current_seq, _) = vault_state(&mut transaction, vault_id).await?;
-        if let Some(authorization) = authorization {
+        if let Some(MutationAuthority::Personal(authorization)) = authorization {
             check_sqlite_personal_mutation(&mut transaction, vault_id, authorization).await?;
         }
         if cursor > current_seq {
@@ -1473,6 +1558,9 @@ impl SqliteStore {
         if let Some(existing) = existing
             && cursor <= existing
         {
+            if let Some(MutationAuthority::Shared(access)) = authorization {
+                Self::recheck_shared_device_tx(&mut transaction, access).await?;
+            }
             transaction.commit().await?;
             return Ok(existing);
         }
@@ -1486,6 +1574,9 @@ impl SqliteStore {
         .bind(now_ms()?)
         .execute(&mut *transaction)
         .await?;
+        if let Some(MutationAuthority::Shared(access)) = authorization {
+            Self::recheck_shared_device_tx(&mut transaction, access).await?;
+        }
         transaction.commit().await.map_err(|_| SyncStoreError::CommitOutcomeUnknown)?;
         Ok(cursor)
     }
@@ -1541,7 +1632,27 @@ impl PostgresStore {
         authorization: &PersonalMutation<'_>,
         writes: &[ObjectWrite],
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
-        self.write_sync_batch_inner(vault_id, writes, Some(authorization)).await
+        self.write_sync_batch_inner(
+            vault_id,
+            writes,
+            Some(MutationAuthority::Personal(authorization)),
+        )
+        .await
+    }
+
+    /// Commit Shared object writes against the current admission, epoch and signer keys.
+    ///
+    /// # Errors
+    /// Rejects a revoked Device or admission, a pending rotation, an old epoch or invalid writes.
+    pub async fn write_shared_sync_batch(
+        &self,
+        vault_id: VaultId,
+        access: SharedVaultAccess<'_>,
+        writes: &[scoplen_api::sync::SyncWrite],
+    ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
+        let writes = prepare_shared_writes(writes)?;
+        self.write_sync_batch_inner(vault_id, &writes, Some(MutationAuthority::Shared(access)))
+            .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1549,11 +1660,14 @@ impl PostgresStore {
         &self,
         vault_id: VaultId,
         writes: &[ObjectWrite],
-        authorization: Option<&PersonalMutation<'_>>,
+        authorization: Option<MutationAuthority<'_>>,
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
         validate_batch(writes, self.sync_write_limits())?;
         let mut transaction = self.pool().begin().await?;
-        if let Some(authorization) = authorization {
+        if let Some(MutationAuthority::Shared(access)) = authorization {
+            Self::authorize_shared_write_tx(&mut transaction, vault_id, access, writes).await?;
+        }
+        if let Some(MutationAuthority::Personal(authorization)) = authorization {
             let epoch =
                 check_postgres_personal_mutation(&mut transaction, vault_id, authorization).await?;
             if writes.iter().any(|write| {
@@ -1690,6 +1804,9 @@ impl PostgresStore {
             },
         )
         .await?;
+        if let Some(MutationAuthority::Shared(access)) = authorization {
+            Self::recheck_shared_device_tx(&mut transaction, access).await?;
+        }
         transaction.commit().await.map_err(|_| SyncStoreError::CommitOutcomeUnknown)?;
         Ok(receipts)
     }
@@ -1819,8 +1936,32 @@ impl PostgresStore {
         authorization: &PersonalMutation<'_>,
         cursor: u64,
     ) -> Result<u64, SyncStoreError> {
-        self.ack_sync_cursor_inner(vault_id, authorization.device_id, cursor, Some(authorization))
-            .await
+        self.ack_sync_cursor_inner(
+            vault_id,
+            authorization.device_id,
+            cursor,
+            Some(MutationAuthority::Personal(authorization)),
+        )
+        .await
+    }
+
+    /// Advance a Shared cursor only for a current native admission.
+    ///
+    /// # Errors
+    /// Rejects a revoked Device or admission, invalid cursor or unavailable storage.
+    pub async fn ack_shared_sync_cursor(
+        &self,
+        vault_id: VaultId,
+        access: SharedVaultAccess<'_>,
+        cursor: u64,
+    ) -> Result<u64, SyncStoreError> {
+        self.ack_sync_cursor_inner(
+            vault_id,
+            access.device.device_id,
+            cursor,
+            Some(MutationAuthority::Shared(access)),
+        )
+        .await
     }
 
     async fn ack_sync_cursor_inner(
@@ -1828,10 +1969,13 @@ impl PostgresStore {
         vault_id: VaultId,
         device_id: DeviceId,
         cursor: u64,
-        authorization: Option<&PersonalMutation<'_>>,
+        authorization: Option<MutationAuthority<'_>>,
     ) -> Result<u64, SyncStoreError> {
         let mut transaction = self.pool().begin().await?;
-        if let Some(authorization) = authorization {
+        if let Some(MutationAuthority::Shared(access)) = authorization {
+            Self::authorize_shared_data_tx(&mut transaction, vault_id, access).await?;
+        }
+        if let Some(MutationAuthority::Personal(authorization)) = authorization {
             check_postgres_personal_mutation(&mut transaction, vault_id, authorization).await?;
         }
         lock_vault_postgres(&mut transaction, vault_id).await?;
@@ -1851,6 +1995,9 @@ impl PostgresStore {
         if let Some(existing) = existing
             && cursor <= existing
         {
+            if let Some(MutationAuthority::Shared(access)) = authorization {
+                Self::recheck_shared_device_tx(&mut transaction, access).await?;
+            }
             transaction.commit().await?;
             return Ok(existing);
         }
@@ -1866,6 +2013,9 @@ impl PostgresStore {
         .bind(now_ms()?)
         .execute(&mut *transaction)
         .await?;
+        if let Some(MutationAuthority::Shared(access)) = authorization {
+            Self::recheck_shared_device_tx(&mut transaction, access).await?;
+        }
         transaction.commit().await.map_err(|_| SyncStoreError::CommitOutcomeUnknown)?;
         Ok(cursor)
     }
@@ -2536,6 +2686,26 @@ impl PostgresStore {
     }
 }
 
+fn prepare_shared_writes(
+    writes: &[scoplen_api::sync::SyncWrite],
+) -> Result<Vec<ObjectWrite>, SyncStoreError> {
+    writes
+        .iter()
+        .map(|write| {
+            let envelope = scoplen_crypto::ObjectEnvelope::decode(&write.payload)
+                .map_err(|_| SyncStoreError::InvalidSharedEnvelope)?;
+            Ok(ObjectWrite {
+                object_id: write.object_id.into_bytes(),
+                base_sequence: write.base_seq,
+                envelope: write.payload.clone(),
+                key_epoch: u64::from(envelope.key_epoch),
+                tombstone: write.tombstone,
+                signer_device_id: Some(envelope.signer_device_id.into_bytes()),
+            })
+        })
+        .collect()
+}
+
 fn map_personal_principal_error(error: &DeviceAuthenticationError) -> SyncStoreError {
     match error {
         DeviceAuthenticationError::Denied { .. } => SyncStoreError::AccessDenied,
@@ -2619,7 +2789,7 @@ async fn check_postgres_personal_mutation(
         .ok_or(SyncStoreError::AuthorizationUnavailable)
 }
 
-async fn lock_vault(
+pub(crate) async fn lock_vault(
     transaction: &mut Transaction<'_, Sqlite>,
     vault_id: VaultId,
 ) -> Result<(), SyncStoreError> {
@@ -2648,7 +2818,7 @@ async fn vault_state(
     ))
 }
 
-async fn lock_vault_postgres(
+pub(crate) async fn lock_vault_postgres(
     transaction: &mut Transaction<'_, Postgres>,
     vault_id: VaultId,
 ) -> Result<(), SyncStoreError> {

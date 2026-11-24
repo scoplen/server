@@ -5,10 +5,11 @@ use scoplen_api::{
     account_admission::AccountRegistrationPayload,
     organization::OrganizationCreateRequest,
     sync::{
-        SyncAddVaultMemberRequest, SyncAddVaultMemberResponse, SyncCreateVaultRequest,
-        SyncCreateVaultResponse, SyncPublishVaultEpochRequest, SyncPublishVaultEpochResponse,
-        SyncSharedVaultKeyDelivery, SyncVaultEpochWrap, SyncVaultKey, SyncVaultRecipient,
-        SyncVaultRecipientsResponse, VaultKind,
+        SyncAckRequest, SyncAddVaultMemberRequest, SyncAddVaultMemberResponse, SyncChangesResponse,
+        SyncCreateVaultRequest, SyncCreateVaultResponse, SyncPublishVaultEpochRequest,
+        SyncPublishVaultEpochResponse, SyncSharedVaultKeyDelivery, SyncVaultEpochWrap,
+        SyncVaultKey, SyncVaultRecipient, SyncVaultRecipientsResponse, SyncVersionsResponse,
+        VaultKind,
     },
     team::{TeamInvitationAcceptRequest, TeamInvitationCreateRequest, TeamRole},
 };
@@ -21,6 +22,44 @@ use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
 use scoplen_sync::http::shared_vault_candidate_router;
 
 const CREATE: &str = "/sync/v1/vaults";
+
+fn shared_credential(device: Uuid) -> Object {
+    let mut object = Object::new(Uuid::now_v7(), ObjectType::CREDENTIAL, 1).expect("credential");
+    for (field, value) in [
+        (1, cbor::Value::Text("Team test credential".into())),
+        (2, cbor::Value::UInt(1)),
+        (3, cbor::Value::UInt(1)),
+        (4, cbor::Value::Bytes(b"test-only shared password".to_vec())),
+    ] {
+        object
+            .insert(
+                FieldPath::field(field).expect("field"),
+                FieldEntry::new(value, Hlc::at(1).expect("clock"), device).expect("entry"),
+            )
+            .expect("credential field");
+    }
+    object.validate().expect("shareable password Credential");
+    object
+}
+
+fn shared_write(
+    vault: Uuid,
+    device: Uuid,
+    epoch: u32,
+    key: &VaultKey,
+    object: &Object,
+    base: Option<u64>,
+) -> Vec<u8> {
+    let payload = ObjectEnvelope::encrypt(vault, epoch, object, key, device, &device_key())
+        .expect("encrypt and sign shared Credential")
+        .encode()
+        .expect("shared envelope");
+    SyncWriteBatch {
+        writes: vec![SyncWrite { object_id: object.id, base_seq: base, payload, tombstone: false }],
+    }
+    .to_cbor()
+    .expect("object batch")
+}
 
 async fn device_request(
     address: SocketAddr,
@@ -414,6 +453,29 @@ macro_rules! candidate {
             )
             .expect("new member opens admitted epoch");
         assert!(opened.as_bytes() == key.as_bytes());
+        let credential = shared_credential(device);
+        let objects_path = format!("/sync/v1/vaults/{vault}/objects");
+        let changes_path = format!("/sync/v1/vaults/{vault}/changes?after=0&limit=10");
+        let snapshot_path = format!("/sync/v1/vaults/{vault}/snapshot?after=0&limit=10");
+        let history_path = format!("{objects_path}/{}/versions", credential.id);
+        let ack_path = format!("/sync/v1/vaults/{vault}/ack");
+        let write = shared_write(vault, device, 1, &key, &credential, None);
+        let wrote = device_request(address, &foreign, "POST", &objects_path, &write).await;
+        assert_eq!(wrote.status, 200);
+        assert_eq!(SyncWriteBatchResponse::from_cbor(&wrote.body).expect("assignment").assignments[0].seq, 1);
+        let snapshot = device_request(address, &foreign, "GET", &snapshot_path, &[]).await;
+        assert_eq!(snapshot.status, 200);
+        let snapshot = SyncSnapshotResponse::from_cbor(&snapshot.body).expect("shared snapshot");
+        assert_eq!(snapshot.objects[0].signer_device_id, Some(device));
+        let decrypted = ObjectEnvelope::decode(&snapshot.objects[0].payload).expect("shared ciphertext")
+            .decrypt(vault, credential.id, &opened, &device_key().public_key_sec1()).expect("recipient opens credential");
+        assert_eq!(decrypted, credential);
+        let history = device_request(address, &foreign, "GET", &history_path, &[]).await;
+        assert_eq!(history.status, 200);
+        assert_eq!(SyncVersionsResponse::from_cbor(&history.body).expect("shared history").versions.len(), 1);
+        let ack = SyncAckRequest { cursor: 1 }.to_cbor().expect("cursor");
+        let acknowledged = device_request(address, &foreign, "POST", &ack_path, &ack).await;
+        assert_eq!(acknowledged.status, 200);
         let (sequence, event): (i64, Vec<u8>) = sqlx::query_as(
             "SELECT sequence,event_bytes FROM audit_events WHERE organization_id=$1 ORDER BY sequence DESC LIMIT 1")
             .bind(organization.id.as_bytes().as_slice()).fetch_one(store.pool()).await.expect("admission audit");
@@ -478,6 +540,22 @@ macro_rules! candidate {
             .await.expect("native member withdrawal");
         let revoked = device_request(address, &foreign, "GET", &keys_path, &[]).await;
         problem(&revoked, 404, "sync.object_not_found");
+        for path in [&changes_path, &snapshot_path, &history_path] {
+            let revoked = device_request(address, &foreign, "GET", path, &[]).await;
+            problem(&revoked, 404, "sync.object_not_found");
+        }
+        let denied = device_request(address, &foreign, "POST", &ack_path, &ack).await;
+        problem(&denied, 404, "sync.object_not_found");
+        let departed_ack: Option<i64> = sqlx::query_scalar("SELECT cursor FROM sync_acks WHERE vault_id=$1 AND device_id=$2")
+            .bind(vault.as_bytes().as_slice()).bind(foreign_device.as_bytes().as_slice()).fetch_optional(store.pool()).await.expect("revoked ACK lookup");
+        assert!(departed_ack.is_none());
+        let pending_write = shared_write(vault, device, 2, &next_key, &credential, Some(1));
+        let fenced = device_request(address, &token, "POST", &objects_path, &pending_write).await;
+        problem(&fenced, 409, "sync.rotation_required");
+        let still_readable = device_request(address, &token, "GET", &changes_path, &[]).await;
+        assert_eq!(still_readable.status, 200);
+        let page = SyncChangesResponse::from_cbor(&still_readable.body).expect("retained changes");
+        assert_eq!(page.changes[0].seq, 1);
         let remaining = device_request(address, &token, "GET", &roster_path, &[]).await;
         let remaining = SyncVaultRecipientsResponse::from_cbor(&remaining.body).expect("remaining roster");
         assert!(remaining.rotation_pending);
@@ -486,6 +564,23 @@ macro_rules! candidate {
         let remaining_epoch = epoch_request(3, &[context], &final_key);
         let publish = device_request(address, &token, "POST", &epochs_path, &remaining_epoch.to_cbor().expect("remaining epoch")).await;
         assert_eq!(publish.status, 200);
+        let stale = device_request(address, &token, "POST", &objects_path, &pending_write).await;
+        problem(&stale, 409, "sync.conflict");
+        let departed_write = shared_write(vault, foreign_device, 3, &final_key, &credential, Some(1));
+        let denied = device_request(address, &token, "POST", &objects_path, &departed_write).await;
+        problem(&denied, 403, "policy.denied");
+        let fresh_write = shared_write(vault, device, 3, &final_key, &credential, Some(1));
+        let updated = device_request(address, &token, "POST", &objects_path, &fresh_write).await;
+        assert_eq!(updated.status, 200);
+        let page = device_request(address, &token, "GET", &changes_path, &[]).await;
+        let page = SyncChangesResponse::from_cbor(&page.body).expect("fresh shared ciphertext");
+        assert_eq!(page.changes[0].seq, 2);
+        let ciphertext = ObjectEnvelope::decode(&page.changes[0].payload).expect("replacement envelope");
+        assert!(ciphertext.decrypt(vault, credential.id, &key, &device_key().public_key_sec1()).is_err());
+        assert!(ciphertext.decrypt(vault, credential.id, &next_key, &device_key().public_key_sec1()).is_err());
+        assert_eq!(ciphertext.decrypt(vault, credential.id, &final_key, &device_key().public_key_sec1()).expect("decrypt current epoch"), credential);
+        let denied = device_request(address, &foreign, "POST", &objects_path, &fresh_write).await;
+        problem(&denied, 404, "sync.object_not_found");
         let fresh_roster = device_request(address, &token, "GET", &roster_path, &[]).await;
         let fresh_roster = SyncVaultRecipientsResponse::from_cbor(&fresh_roster.body).expect("rotated roster");
         assert_eq!(fresh_roster.served_epochs, [1, 2, 3]);
@@ -562,7 +657,7 @@ macro_rules! candidate {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines, reason = "Cover the native Device HTTP lifecycle")]
-async fn sqlite_shared_vault_candidate_uses_device_proof_and_delivers_initial_key() {
+async fn sqlite_shared_vault_candidate_authorizes_credential_lifecycle() {
     let directory = directory();
     let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("SQLite");
     candidate!(
@@ -579,7 +674,7 @@ async fn sqlite_shared_vault_candidate_uses_device_proof_and_delivers_initial_ke
 #[cfg(feature = "postgres-integration")]
 #[tokio::test]
 #[allow(clippy::too_many_lines, reason = "Cover the native Device HTTP lifecycle")]
-async fn postgres_shared_vault_candidate_uses_device_proof_and_delivers_initial_key() {
+async fn postgres_shared_vault_candidate_authorizes_credential_lifecycle() {
     let directory = directory();
     let database = std::env::var("SCOPLEN_TEST_DATABASE_URL").expect("owned database");
     let admin = sqlx::PgPool::connect(&database).await.expect("admin");

@@ -621,6 +621,12 @@ macro_rules! teams {
                     )")
                     .bind(organization.as_bytes().as_slice()).bind(membership).execute(&mut **tx).await?;
                 }
+                sqlx::query("DELETE FROM sync_acks WHERE (vault_id,device_id) IN (
+                    SELECT r.vault_id,d.device_id FROM organization_shared_vault_recipients r
+                    JOIN identity_devices d ON d.account_id=r.account_id
+                    WHERE r.organization_id=$1 AND (r.membership_id=$2 OR $2 IS NULL)
+                )")
+                .bind(organization.as_bytes().as_slice()).bind(membership).execute(&mut **tx).await?;
                 sqlx::query("DELETE FROM sync_vault_members WHERE (vault_id,account_id) IN (
                     SELECT vault_id,account_id FROM organization_shared_vault_recipients
                     WHERE organization_id=$1 AND (membership_id=$2 OR $2 IS NULL)

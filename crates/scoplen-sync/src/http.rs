@@ -750,6 +750,39 @@ impl SyncBackend {
             cursor: u64,
         ) -> Result<u64, storage::SyncStoreError>
     );
+    backend_async!(
+        read_shared_sync_page(
+            vault_id: storage::VaultId,
+            access: storage::SharedVaultAccess<'_>,
+            query: api::SyncChangesQuery,
+            exclude_purged_cursor: bool,
+            limits: api::SyncReadLimits,
+        ) -> Result<storage::ChangePage, storage::SyncStoreError>
+    );
+    backend_async!(
+        read_shared_sync_versions(
+            vault_id: storage::VaultId,
+            access: storage::SharedVaultAccess<'_>,
+            object_id: storage::ObjectId,
+            limits: api::SyncReadLimits,
+        )
+            -> Result<Vec<storage::SyncChange>, storage::SyncStoreError>
+    );
+    backend_async!(
+        write_shared_sync_batch(
+            vault_id: storage::VaultId,
+            access: storage::SharedVaultAccess<'_>,
+            writes: &[api::SyncWrite],
+        )
+            -> Result<Vec<storage::WriteReceipt>, storage::SyncStoreError>
+    );
+    backend_async!(
+        ack_shared_sync_cursor(
+            vault_id: storage::VaultId,
+            access: storage::SharedVaultAccess<'_>,
+            cursor: u64,
+        ) -> Result<u64, storage::SyncStoreError>
+    );
 }
 
 /// Build the supported K-4 router with an explicit authentication implementation.
@@ -1202,14 +1235,18 @@ async fn changes<A: SyncAuthenticator>(
 ) -> SyncResult<Response> {
     let instance = request_id(&headers);
     let vault = parse_uuid(&vault, "vault", &instance)?;
-    let identity =
-        authorize(&state, &method, &uri, &headers, vault, SyncOperation::Read, &instance).await?;
+    let access =
+        authenticate_object_vault(&state, &method, &uri, &headers, vault, &instance).await?;
+    access.require_ordinary(&state, vault, SyncOperation::Read, &instance).await?;
     let query = parse_query(uri.query(), &instance)?;
-    let page = state
-        .store
-        .sync_changes_with_read_limits(vault, query.after, query.limit, state.read_body_limits.0)
-        .await
-        .map_err(|error| SyncHttpError::from_page_store(error, &instance))?;
+    let limits = state.read_body_limits.0;
+    let page = match access.shared() {
+        Some(access) => state.store.read_shared_sync_page(vault, access, query, true, limits).await,
+        None => {
+            state.store.sync_changes_with_read_limits(vault, query.after, query.limit, limits).await
+        }
+    }
+    .map_err(|error| SyncHttpError::from_page_store(error, &instance))?;
     let response = api::SyncChangesResponse {
         changes: page.changes.into_iter().map(change_to_api).collect(),
         next_cursor: page.next_cursor,
@@ -1218,7 +1255,6 @@ async fn changes<A: SyncAuthenticator>(
     response
         .validate_for_query_with_limits(&query, state.read_body_limits.0)
         .map_err(|_| SyncHttpError::invalid_stored_response(&instance))?;
-    let _ = identity;
     Ok(cbor_response(
         response
             .to_cbor_with_limits(state.read_body_limits.0)
@@ -1235,24 +1271,34 @@ async fn snapshot<A: SyncAuthenticator>(
 ) -> SyncResult<Response> {
     let instance = request_id(&headers);
     let vault = parse_uuid(&vault, "vault", &instance)?;
-    let identity =
-        authorize(&state, &method, &uri, &headers, vault, SyncOperation::Snapshot, &instance)
-            .await?;
+    let access =
+        authenticate_object_vault(&state, &method, &uri, &headers, vault, &instance).await?;
+    access.require_ordinary(&state, vault, SyncOperation::Snapshot, &instance).await?;
     let query = parse_query(uri.query(), &instance)?;
-    let page = state
-        .store
-        .sync_snapshot_with_read_limits(vault, query.after, query.limit, state.read_body_limits.0)
-        .await
-        .map_err(|error| SyncHttpError::from_page_store(error, &instance))?;
+    let limits = state.read_body_limits.0;
+    let page = match access.shared() {
+        Some(access) => {
+            state.store.read_shared_sync_page(vault, access, query, false, limits).await
+        }
+        None => state
+            .store
+            .sync_snapshot_with_read_limits(vault, query.after, query.limit, limits)
+            .await
+            .map(|page| storage::ChangePage {
+                changes: page.objects,
+                next_cursor: page.next_cursor,
+                more: page.more,
+            }),
+    }
+    .map_err(|error| SyncHttpError::from_page_store(error, &instance))?;
     let response = api::SyncSnapshotResponse {
-        objects: page.objects.into_iter().map(change_to_api).collect(),
+        objects: page.changes.into_iter().map(change_to_api).collect(),
         next_cursor: page.next_cursor,
         more: page.more,
     };
     response
         .validate_for_query_with_limits(&query, state.read_body_limits.0)
         .map_err(|_| SyncHttpError::invalid_stored_response(&instance))?;
-    let _ = identity;
     Ok(cbor_response(
         response
             .to_cbor_with_limits(state.read_body_limits.0)
@@ -1270,39 +1316,33 @@ async fn versions<A: SyncAuthenticator>(
     let instance = request_id(&headers);
     let vault = parse_uuid(&vault, "vault", &instance)?;
     let object = parse_uuid(&object, "object", &instance)?;
-    let (identity, expires_at) = state
-        .authenticator
-        .authenticate_expiring(&method, &uri, &headers)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
-    if let Some(response) = state
-        .authenticator
-        .organization_versions(identity, expires_at, vault, object, state.read_body_limits.0)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?
-    {
-        return Ok(cbor_response(
-            response
-                .to_cbor_with_limits(state.read_body_limits.0)
-                .map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
-        ));
+    let access =
+        authenticate_object_vault(&state, &method, &uri, &headers, vault, &instance).await?;
+    let limits = state.read_body_limits.0;
+    let versions = if let Some(authority) = access.shared() {
+        state.store.read_shared_sync_versions(vault, authority, object, limits).await
+    } else {
+        if let Some(response) = state
+            .authenticator
+            .organization_versions(access.identity, access.expires_at, vault, object, limits)
+            .await
+            .map_err(|error| SyncHttpError::from_auth(error, &instance))?
+        {
+            return Ok(cbor_response(
+                response
+                    .to_cbor_with_limits(limits)
+                    .map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
+            ));
+        }
+        access.require_ordinary(&state, vault, SyncOperation::Versions, &instance).await?;
+        state.store.sync_versions_with_read_limits(vault, object, limits).await
     }
-    state
-        .authenticator
-        .authorize_expiring(identity, expires_at, vault, SyncOperation::Versions)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
-    let versions = state
-        .store
-        .sync_versions_with_read_limits(vault, object, state.read_body_limits.0)
-        .await
-        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
+    .map_err(|error| SyncHttpError::from_store(error, &instance))?;
     let response =
         api::SyncVersionsResponse { versions: versions.into_iter().map(change_to_api).collect() };
     response
         .validate_for_object_with_limits(Uuid::from_bytes(object), state.read_body_limits.0)
         .map_err(|_| SyncHttpError::invalid_stored_response(&instance))?;
-    let _ = identity;
     Ok(cbor_response(
         response
             .to_cbor_with_limits(state.read_body_limits.0)
@@ -1322,9 +1362,10 @@ async fn objects<A: SyncAuthenticator>(
     let instance = request_id(&headers);
     require_cbor(&headers, &instance)?;
     let vault = parse_uuid(&vault, "vault", &instance)?;
-    let identity =
-        authorize(&state, &method, &uri, &headers, vault, SyncOperation::Write, &instance).await?;
-    admit_object_write(&state, identity.device_id, &instance).await?;
+    let access =
+        authenticate_object_vault(&state, &method, &uri, &headers, vault, &instance).await?;
+    access.require_ordinary(&state, vault, SyncOperation::Write, &instance).await?;
+    admit_object_write(&state, access.identity.device_id, &instance).await?;
     if state
         .store
         .sync_vault_kind(vault)
@@ -1350,41 +1391,25 @@ async fn objects<A: SyncAuthenticator>(
     })?;
     let limits = state.write_body_limits.codec_limits();
     let batch = decode_write_batch(&body, limits, &instance)?;
-    let key_epochs = state
-        .authenticator
-        .validate_write(identity, vault, &batch.writes)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
-    if key_epochs.len() != batch.writes.len() || key_epochs.contains(&0) {
-        return Err(SyncHttpError::known(
-            &instance,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sync.storage_unavailable",
-            "Sync service unavailable",
-            "The envelope validator returned an invalid key-epoch set; no data changed and retrying may help.",
-            false,
-            true,
-        ));
-    }
-    let writes = batch
-        .writes
-        .iter()
-        .zip(key_epochs)
-        .map(|(write, key_epoch)| storage::ObjectWrite {
-            object_id: write.object_id.into_bytes(),
-            base_sequence: write.base_seq,
-            envelope: write.payload.clone(),
-            key_epoch,
-            tombstone: write.tombstone,
-            signer_device_id: Some(identity.device_id),
-        })
-        .collect::<Vec<_>>();
-    let receipts =
-        state
-            .authenticator
-            .commit_write(identity, vault, &writes, &state.store)
-            .await
-            .map_err(|error| SyncHttpError::from_write_store(error, &batch, limits, &instance))?;
+    let receipts = if let Some(authority) = access.shared() {
+        state.store.write_shared_sync_batch(vault, authority, &batch.writes).await
+    } else {
+        let epochs = state.authenticator.validate_write(access.identity, vault, &batch.writes).await
+            .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+        if epochs.len() != batch.writes.len() || epochs.contains(&0) {
+            return Err(SyncHttpError::known(
+                &instance, StatusCode::SERVICE_UNAVAILABLE, "sync.storage_unavailable",
+                "Sync service unavailable",
+                "The envelope validator returned an invalid key-epoch set; no data changed and retrying may help.",
+                false, true,
+            ));
+        }
+        let writes = batch.writes.iter().zip(epochs).map(|(write, key_epoch)| storage::ObjectWrite {
+            object_id: write.object_id.into_bytes(), base_sequence: write.base_seq, envelope: write.payload.clone(),
+            key_epoch, tombstone: write.tombstone, signer_device_id: Some(access.identity.device_id),
+        }).collect::<Vec<_>>();
+        state.authenticator.commit_write(access.identity, vault, &writes, &state.store).await
+    }.map_err(|error| SyncHttpError::from_write_store(error, &batch, limits, &instance))?;
     let response = api::SyncWriteBatchResponse {
         assignments: receipts
             .into_iter()
@@ -1495,65 +1520,118 @@ async fn ack<A: SyncAuthenticator>(
     let instance = request_id(&headers);
     require_cbor(&headers, &instance)?;
     let vault = parse_uuid(&vault, "vault", &instance)?;
-    let (identity, expires_at) = state
-        .authenticator
-        .authenticate_expiring(&method, &uri, &headers)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    let access =
+        authenticate_object_vault(&state, &method, &uri, &headers, vault, &instance).await?;
     let body = to_bytes(body, api::MAX_SYNC_ORGANIZATION_ACK_REQUEST_BYTES)
         .await
         .map_err(|_| SyncHttpError::invalid(&instance, "acknowledgement request is too large"))?;
-    if let Ok(request) = api::SyncOrganizationAckRequest::from_cbor(&body) {
+    if access.shared().is_none()
+        && let Ok(request) = api::SyncOrganizationAckRequest::from_cbor(&body)
+    {
         let response = state
             .authenticator
-            .commit_organization_ack(identity, expires_at, vault, request)
+            .commit_organization_ack(access.identity, access.expires_at, vault, request)
             .await
             .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
         return Ok(cbor_response(response.to_cbor().map_err(|_| {
             SyncHttpError::invalid(&instance, "invalid Organization acknowledgement")
         })?));
     }
-    state
-        .authenticator
-        .authorize(identity, vault, SyncOperation::Acknowledge)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    if access.shared().is_none() {
+        state
+            .authenticator
+            .authorize(access.identity, vault, SyncOperation::Acknowledge)
+            .await
+            .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    }
     if body.len() > MAX_ACK_REQUEST_BYTES {
         return Err(SyncHttpError::invalid(&instance, "acknowledgement request is too large"));
     }
     let request = api::SyncAckRequest::from_cbor(&body).map_err(|error| {
         SyncHttpError::invalid(&instance, format!("invalid acknowledgement: {error}"))
     })?;
-    let cursor = state
-        .authenticator
-        .commit_ack(identity, vault, request.cursor, &state.store)
-        .await
-        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
+    let cursor = match access.shared() {
+        Some(authority) => {
+            state.store.ack_shared_sync_cursor(vault, authority, request.cursor).await
+        }
+        None => {
+            state
+                .authenticator
+                .commit_ack(access.identity, vault, request.cursor, &state.store)
+                .await
+        }
+    }
+    .map_err(|error| SyncHttpError::from_store(error, &instance))?;
     Ok(cbor_response(api::SyncAckResponse { cursor }.to_cbor().map_err(|error| {
         SyncHttpError::invalid(&instance, format!("could not encode acknowledgement: {error}"))
     })?))
 }
 
-async fn authorize<A: SyncAuthenticator>(
+struct ObjectVaultAccess {
+    identity: AuthenticatedDevice,
+    expires_at: Option<u64>,
+    shared_device: Option<CurrentPrincipal>,
+}
+
+impl ObjectVaultAccess {
+    fn shared(&self) -> Option<storage::SharedVaultAccess<'_>> {
+        self.shared_device
+            .as_ref()
+            .zip(self.expires_at)
+            .map(|(device, expires_at)| storage::SharedVaultAccess { device, expires_at })
+    }
+
+    async fn require_ordinary<A: SyncAuthenticator>(
+        &self,
+        state: &SyncHttpState<A>,
+        vault: storage::VaultId,
+        operation: SyncOperation,
+        instance: &str,
+    ) -> SyncResult<()> {
+        if self.shared_device.is_none() {
+            state
+                .authenticator
+                .authorize_expiring(self.identity, self.expires_at, vault, operation)
+                .await
+                .map_err(|error| SyncHttpError::from_auth(error, instance))?;
+        }
+        Ok(())
+    }
+}
+
+async fn authenticate_object_vault<A: SyncAuthenticator>(
     state: &SyncHttpState<A>,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
     vault: storage::VaultId,
-    operation: SyncOperation,
     instance: &str,
-) -> SyncResult<AuthenticatedDevice> {
-    let (identity, expires_at) = state
+) -> SyncResult<ObjectVaultAccess> {
+    if state.shared_vault_signer.is_none() {
+        let (identity, expires_at) = state
+            .authenticator
+            .authenticate_expiring(method, uri, headers)
+            .await
+            .map_err(|error| SyncHttpError::from_auth(error, instance))?;
+        return Ok(ObjectVaultAccess { identity, expires_at, shared_device: None });
+    }
+    let (device, expires_at) = state
         .authenticator
-        .authenticate_expiring(method, uri, headers)
+        .authenticate_shared_vault(method, uri, headers)
         .await
         .map_err(|error| SyncHttpError::from_auth(error, instance))?;
-    state
-        .authenticator
-        .authorize_expiring(identity, expires_at, vault, operation)
-        .await
-        .map_err(|error| SyncHttpError::from_auth(error, instance))?;
-    Ok(identity)
+    let shared = match state.store.sync_vault_kind(vault).await {
+        Ok(kind) => kind == storage::VaultKind::Shared,
+        Err(storage::SyncStoreError::VaultNotFound) => false,
+        Err(error) => return Err(SyncHttpError::from_store(error, instance)),
+    };
+    let identity =
+        AuthenticatedDevice { account_id: device.account_id, device_id: device.device_id };
+    Ok(ObjectVaultAccess {
+        identity,
+        expires_at: Some(expires_at),
+        shared_device: shared.then_some(device),
+    })
 }
 
 fn parse_query(raw: Option<&str>, instance: &str) -> SyncResult<api::SyncChangesQuery> {
@@ -1655,12 +1733,33 @@ impl SyncHttpError {
     #[allow(clippy::too_many_lines)]
     fn from_store(error: storage::SyncStoreError, instance: &str) -> Box<Self> {
         match error {
+            storage::SyncStoreError::AuthenticationRequired => Self::known(
+                instance,
+                StatusCode::UNAUTHORIZED,
+                "auth.authentication_required",
+                "Authentication required",
+                "The Device proof is no longer current.",
+                false,
+                false,
+            ),
+            storage::SyncStoreError::RotationRequired => Self::known(
+                instance,
+                StatusCode::CONFLICT,
+                "sync.rotation_required",
+                "Shared vault rotation required",
+                "Publish the next vault epoch before writing objects.",
+                false,
+                false,
+            ),
+            storage::SyncStoreError::InvalidSharedEnvelope => {
+                Self::invalid(instance, "The shared object envelope or signature is invalid.")
+            }
             storage::SyncStoreError::AccessDenied => Self::known(
                 instance,
                 StatusCode::FORBIDDEN,
                 "policy.denied",
                 "Access denied",
-                "The device can no longer mutate this Personal vault; no data changed.",
+                "The device or signer can no longer mutate this vault; no data changed.",
                 false,
                 false,
             ),
@@ -1697,7 +1796,7 @@ impl SyncHttpError {
                 "sync.conflict",
                 "Sync vault epoch conflict",
                 format!(
-                    "The requested vault epoch follows neither the current epoch {current_epoch} nor an exact replay; no data changed and fetch current keys before retrying."
+                    "The current vault epoch is {current_epoch}. No data changed. Fetch current vault state and keys before retrying."
                 ),
                 false,
                 true,

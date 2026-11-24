@@ -222,12 +222,25 @@ pub(super) async fn sqlite_page(
     purge: bool,
     limits: Option<SyncReadLimits>,
 ) -> Result<ChangePage, SyncStoreError> {
+    let mut tx = store.pool().begin().await?;
+    let page = sqlite_page_in_transaction(&mut tx, vault, after, limit, purge, limits).await?;
+    tx.commit().await?;
+    Ok(page)
+}
+
+pub(crate) async fn sqlite_page_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    vault: VaultId,
+    after: u64,
+    limit: u16,
+    purge: bool,
+    limits: Option<SyncReadLimits>,
+) -> Result<ChangePage, SyncStoreError> {
     validate_limits(limits)?;
     if !(1..=MAX_PAGE_SIZE).contains(&limit) {
         return Err(SyncStoreError::InvalidPageSize);
     }
-    let mut tx = store.pool().begin().await?;
-    let (current_seq, horizon) = vault_state(&mut tx, vault).await?;
+    let (current_seq, horizon) = vault_state(tx, vault).await?;
     if purge && after < horizon {
         return Err(SyncStoreError::CursorExpired { purge_horizon: horizon });
     }
@@ -235,7 +248,7 @@ pub(super) async fn sqlite_page(
         return Err(SyncStoreError::CursorAhead { cursor: after, current: current_seq });
     }
     let rows = sqlx::query("SELECT CASE WHEN length(object_id) = 16 THEN object_id ELSE X'' END AS object_id, sequence, tombstone, CASE WHEN signer_device_id IS NULL OR length(signer_device_id) = 16 THEN signer_device_id ELSE X'' END AS signer_device_id, key_epoch, length(envelope) AS envelope_bytes, typeof(envelope) AS envelope_type FROM sync_objects WHERE vault_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?")
-        .bind(vault.as_slice()).bind(sequence_to_sql(after)?).bind(i64::from(limit) + 1).fetch_all(&mut *tx).await?;
+        .bind(vault.as_slice()).bind(sequence_to_sql(after)?).bind(i64::from(limit) + 1).fetch_all(&mut **tx).await?;
     let more = rows.len() > usize::from(limit);
     let metadata = rows
         .iter()
@@ -251,7 +264,7 @@ pub(super) async fn sqlite_page(
         tests::payload_query(vault);
         let rows = sqlx::query("SELECT object_id, sequence, envelope, tombstone, signer_device_id, key_epoch FROM sync_objects WHERE vault_id = ? AND sequence > ? AND sequence <= ? AND length(envelope) <= ? ORDER BY sequence ASC LIMIT ?")
             .bind(vault.as_slice()).bind(sequence_to_sql(after)?).bind(sequence_to_sql(last.change.sequence)?).bind(payload_bound(metadata)).bind(i64::try_from(metadata.len()).expect("bounded page count"))
-            .fetch_all(&mut *tx).await?;
+            .fetch_all(&mut **tx).await?;
         for row in rows {
             let change = change_from_row(
                 id_from_bytes(&row.try_get::<Vec<u8>, _>("object_id")?, "object_id")?,
@@ -263,7 +276,6 @@ pub(super) async fn sqlite_page(
         }
     }
     verify_payloads(metadata, &changes)?;
-    tx.commit().await?;
     Ok(ChangePage { changes, next_cursor: selected.cursor, more: selected.more })
 }
 
@@ -275,17 +287,30 @@ pub(super) async fn postgres_page(
     purge: bool,
     limits: Option<SyncReadLimits>,
 ) -> Result<ChangePage, SyncStoreError> {
-    validate_limits(limits)?;
-    if !(1..=MAX_PAGE_SIZE).contains(&limit) {
-        return Err(SyncStoreError::InvalidPageSize);
-    }
     let mut tx = store.pool().begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
+    let page = postgres_page_in_transaction(&mut tx, vault, after, limit, purge, limits).await?;
+    tx.commit().await?;
+    Ok(page)
+}
+
+pub(crate) async fn postgres_page_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    vault: VaultId,
+    after: u64,
+    limit: u16,
+    purge: bool,
+    limits: Option<SyncReadLimits>,
+) -> Result<ChangePage, SyncStoreError> {
+    validate_limits(limits)?;
+    if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+        return Err(SyncStoreError::InvalidPageSize);
+    }
     let row = sqlx::query("SELECT current_seq, purge_horizon FROM sync_vaults WHERE vault_id = $1")
         .bind(vault.as_slice())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(SyncStoreError::VaultNotFound)?;
     let current_seq = sequence_from_sql(row.try_get("current_seq")?)?;
@@ -297,7 +322,7 @@ pub(super) async fn postgres_page(
         return Err(SyncStoreError::CursorAhead { cursor: after, current: current_seq });
     }
     let rows = sqlx::query("SELECT CASE WHEN octet_length(object_id) = 16 THEN object_id ELSE ''::BYTEA END AS object_id, sequence, tombstone, CASE WHEN signer_device_id IS NULL OR octet_length(signer_device_id) = 16 THEN signer_device_id ELSE ''::BYTEA END AS signer_device_id, key_epoch, octet_length(envelope)::BIGINT AS envelope_bytes FROM sync_objects WHERE vault_id = $1 AND sequence > $2 ORDER BY sequence ASC LIMIT $3")
-        .bind(vault.as_slice()).bind(sequence_to_sql(after)?).bind(i64::from(limit) + 1).fetch_all(&mut *tx).await?;
+        .bind(vault.as_slice()).bind(sequence_to_sql(after)?).bind(i64::from(limit) + 1).fetch_all(&mut **tx).await?;
     let more = rows.len() > usize::from(limit);
     let metadata = rows
         .iter()
@@ -313,7 +338,7 @@ pub(super) async fn postgres_page(
         tests::payload_query(vault);
         let rows = sqlx::query("SELECT object_id, sequence, envelope, tombstone, signer_device_id, key_epoch FROM sync_objects WHERE vault_id = $1 AND sequence > $2 AND sequence <= $3 AND octet_length(envelope) <= $4 ORDER BY sequence ASC LIMIT $5")
             .bind(vault.as_slice()).bind(sequence_to_sql(after)?).bind(sequence_to_sql(last.change.sequence)?).bind(payload_bound(metadata)).bind(i64::try_from(metadata.len()).expect("bounded page count"))
-            .fetch_all(&mut *tx).await?;
+            .fetch_all(&mut **tx).await?;
         for row in rows {
             let change = change_from_postgres_row(
                 id_from_bytes(&row.try_get::<Vec<u8>, _>("object_id")?, "object_id")?,
@@ -325,7 +350,6 @@ pub(super) async fn postgres_page(
         }
     }
     verify_payloads(metadata, &changes)?;
-    tx.commit().await?;
     Ok(ChangePage { changes, next_cursor: selected.cursor, more: selected.more })
 }
 

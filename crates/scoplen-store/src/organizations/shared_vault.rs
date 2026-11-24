@@ -3,13 +3,13 @@
 
 use scoplen_api::sync::{
     MAX_SYNC_VAULT_KEY_EPOCHS, MAX_SYNC_VAULT_RECIPIENTS, SessionVault, SyncAddVaultMemberRequest,
-    SyncAddVaultMemberResponse, SyncCreateVaultRequest, SyncCreateVaultResponse,
-    SyncPublishVaultEpochRequest, SyncPublishVaultEpochResponse, SyncSharedVaultKey,
-    SyncSharedVaultKeyDelivery, SyncSharedVaultKeyPublication, SyncVaultRecipient,
-    SyncVaultRecipientsResponse, VaultKind,
+    SyncAddVaultMemberResponse, SyncChangesQuery, SyncCreateVaultRequest, SyncCreateVaultResponse,
+    SyncPublishVaultEpochRequest, SyncPublishVaultEpochResponse, SyncReadLimits,
+    SyncSharedVaultKey, SyncSharedVaultKeyDelivery, SyncSharedVaultKeyPublication,
+    SyncVaultRecipient, SyncVaultRecipientsResponse, VaultKind,
 };
 use scoplen_crypto::{
-    SharedVaultAuthorityContext, SharedVaultAuthorityReceipt, SharedVaultKeyWrap,
+    ObjectEnvelope, SharedVaultAuthorityContext, SharedVaultAuthorityReceipt, SharedVaultKeyWrap,
     SharedVaultWrapContext, SharedVaultWrapOperation, SharedVaultWrapParty,
 };
 use sqlx::{Postgres, Row, Sqlite, Transaction};
@@ -17,9 +17,23 @@ use sqlx::{Postgres, Row, Sqlite, Transaction};
 use super::{
     CurrentPrincipal, OrganizationStoreError as Error, PostgresStore, SqliteStore, Uuid,
     actor_audit, append_audit_event_in_postgres_transaction, append_audit_event_in_transaction,
-    lock_postgres, lock_sqlite, now_ms, postgres_actor, sqlite_actor,
+    lock_postgres, lock_sqlite, now_ms, postgres_actor, postgres_principal, sqlite_actor,
+    sqlite_principal,
 };
-use crate::kms::LocalAuditSigner;
+use crate::{
+    kms::LocalAuditSigner,
+    sync::{
+        ChangePage, ObjectId, ObjectWrite, SharedVaultAccess, SyncChange, SyncStoreError, VaultId,
+    },
+};
+
+fn data_access_error(error: Error) -> SyncStoreError {
+    match error {
+        Error::NotFound => SyncStoreError::VaultNotFound,
+        Error::AuthenticationRequired => SyncStoreError::AuthenticationRequired,
+        _ => SyncStoreError::AuthorizationUnavailable,
+    }
+}
 
 /// Fixed failures from the native Shared vault creation transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -109,8 +123,137 @@ fn key_publication(recipient: &SyncVaultRecipient) -> SyncSharedVaultKeyPublicat
 }
 
 macro_rules! shared_vaults {
-    ($store:ty, $db:ty, $begin:literal, $lock:ident, $actor:ident, $audit:ident, $quota:ident) => {
+    ($store:ty, $db:ty, $begin:literal, $lock:ident, $actor:ident, $principal:ident,
+     $audit:ident, $quota:ident, $page:ident, $versions:ident, $lock_data:ident) => {
         impl $store {
+            async fn shared_data_participant(
+                tx: &mut Transaction<'_, $db>, vault: VaultId, account: [u8; 16],
+            ) -> Result<(u64, bool), SyncStoreError> {
+                let row = sqlx::query::<$db>(
+                    "SELECT s.key_epoch,v.rotation_pending FROM organization_shared_vaults o
+                     JOIN sync_vaults v ON v.vault_id=o.vault_id AND v.kind='shared'
+                     JOIN organization_shared_vault_recipients r ON r.vault_id=o.vault_id AND r.organization_id=o.organization_id
+                     JOIN organization_memberships m ON m.id=r.membership_id AND m.organization_id=o.organization_id AND m.account_id=r.account_id AND m.status='active'
+                     JOIN organization_shared_vault_admissions a ON a.vault_id=r.vault_id AND a.account_id=r.account_id AND a.membership_id=r.membership_id
+                     JOIN sync_vault_members s ON s.vault_id=r.vault_id AND s.account_id=r.account_id AND s.role IN ('admin','member')
+                     JOIN organization_shared_vault_key_evidence e ON e.vault_id=a.vault_id AND e.account_id=a.account_id AND e.admission_id=a.admission_id AND e.epoch=s.key_epoch
+                     WHERE o.vault_id=$1 AND r.account_id=$2",
+                ).bind(vault.as_slice()).bind(account.as_slice()).fetch_optional(&mut **tx).await?
+                 .ok_or(SyncStoreError::VaultNotFound)?;
+                let epoch = u64::try_from(row.try_get::<i64,_>("key_epoch")?)
+                    .ok().filter(|epoch| *epoch>0).ok_or(SyncStoreError::AuthorizationUnavailable)?;
+                Ok((epoch,row.try_get("rotation_pending")?))
+            }
+
+            pub(crate) async fn authorize_shared_data_tx(
+                tx: &mut Transaction<'_, $db>, vault: VaultId, access: SharedVaultAccess<'_>,
+            ) -> Result<(u64,bool), SyncStoreError> {
+                $lock(tx, &access.device.account_id, false).await.map_err(data_access_error)?;
+                $actor(tx, access.device, access.expires_at).await.map_err(data_access_error)?;
+                let org = sqlx::query_scalar::<$db, Vec<u8>>(
+                    "SELECT organization_id FROM organization_shared_vaults WHERE vault_id=$1",
+                ).bind(vault.as_slice()).fetch_optional(&mut **tx).await?.ok_or(SyncStoreError::VaultNotFound)?;
+                let organization = Uuid::from_slice(&org).map_err(|_| SyncStoreError::AuthorizationUnavailable)?;
+                Self::lock_team(tx, organization).await.map_err(data_access_error)?;
+                Self::shared_data_participant(tx, vault, access.device.account_id).await
+            }
+
+            pub(crate) async fn authorize_shared_write_tx(
+                tx: &mut Transaction<'_, $db>, vault: VaultId, access: SharedVaultAccess<'_>, writes: &[ObjectWrite],
+            ) -> Result<(), SyncStoreError> {
+                let mut signers = std::collections::BTreeMap::new();
+                for write in writes {
+                    let device = write.signer_device_id.ok_or(SyncStoreError::InvalidSharedEnvelope)?;
+                    if let std::collections::btree_map::Entry::Vacant(entry) = signers.entry(device) {
+                        let bytes = sqlx::query_scalar::<$db, Vec<u8>>(
+                            "SELECT account_id FROM identity_devices WHERE device_id=$1",
+                        ).bind(device.as_slice()).fetch_optional(&mut **tx).await?;
+                        let account = bytes.map(<[u8;16]>::try_from).transpose()
+                            .map_err(|_| SyncStoreError::AuthorizationUnavailable)?;
+                        entry.insert(account);
+                    }
+                }
+                let mut accounts = signers.values().copied().flatten().collect::<Vec<_>>();
+                accounts.push(access.device.account_id);
+                accounts.sort_unstable();
+                accounts.dedup();
+                for account in &accounts {
+                    $lock(tx, account, false).await.map_err(data_access_error)?;
+                }
+                let (epoch, pending) = Self::authorize_shared_data_tx(tx, vault, access).await?;
+                if pending {
+                    return Err(SyncStoreError::RotationRequired);
+                }
+                for account in accounts.into_iter().filter(|account| *account != access.device.account_id) {
+                    let (signer_epoch, _) = Self::shared_data_participant(tx, vault, account).await.map_err(|error| {
+                        if matches!(error, SyncStoreError::VaultNotFound) { SyncStoreError::AccessDenied } else { error }
+                    })?;
+                    if signer_epoch != epoch {
+                        return Err(SyncStoreError::AuthorizationUnavailable);
+                    }
+                }
+                let mut certificates = std::collections::BTreeMap::new();
+                for (device, account) in signers {
+                    let account = account.ok_or(SyncStoreError::AccessDenied)?;
+                    let principal = $principal(tx, device).await
+                        .map_err(|error| data_access_error(Error::from(error)))?.ok_or(SyncStoreError::AccessDenied)?;
+                    if principal.account_id != account {
+                        return Err(SyncStoreError::AccessDenied);
+                    }
+                    certificates.insert(device, principal.signing_public_key);
+                }
+                for write in writes {
+                    let envelope = ObjectEnvelope::decode(&write.envelope).map_err(|_| SyncStoreError::InvalidSharedEnvelope)?;
+                    let signer = envelope.signer_device_id.into_bytes();
+                    if write.signer_device_id != Some(signer) || write.key_epoch != u64::from(envelope.key_epoch) {
+                        return Err(SyncStoreError::InvalidSharedEnvelope);
+                    }
+                    let key = certificates.get(&signer).ok_or(SyncStoreError::AccessDenied)?;
+                    envelope.verify_signature(Uuid::from_bytes(vault), Uuid::from_bytes(write.object_id), key)
+                        .map_err(|_| SyncStoreError::InvalidSharedEnvelope)?;
+                    if write.key_epoch != epoch {
+                        return Err(SyncStoreError::EpochConflict { current_epoch: epoch });
+                    }
+                }
+                Ok(())
+            }
+
+            pub(crate) async fn recheck_shared_device_tx(
+                tx: &mut Transaction<'_, $db>, access: SharedVaultAccess<'_>,
+            ) -> Result<(), SyncStoreError> {
+                $actor(tx, access.device, access.expires_at).await.map_err(data_access_error)
+            }
+
+            /// Read a shared change or snapshot page under the same transaction as current admission.
+            /// # Errors
+            /// Rejects a foreign or withdrawn admission, invalid cursor or unavailable storage.
+            pub async fn read_shared_sync_page(
+                &self, vault: VaultId, access: SharedVaultAccess<'_>, query: SyncChangesQuery,
+                exclude_purged_cursor: bool, limits: SyncReadLimits,
+            ) -> Result<ChangePage, SyncStoreError> {
+                let mut tx = self.pool.begin_with($begin).await?;
+                Self::authorize_shared_data_tx(&mut tx, vault, access).await?;
+                crate::sync::$lock_data(&mut tx, vault).await?;
+                let page = crate::sync::read::$page(&mut tx, vault, query.after, query.limit, exclude_purged_cursor, Some(limits)).await?;
+                Self::recheck_shared_device_tx(&mut tx, access).await?;
+                tx.commit().await?;
+                Ok(page)
+            }
+
+            /// Serve encrypted retained versions under current Device and vault admission.
+            /// # Errors
+            /// Rejects a foreign or withdrawn admission, unknown object or unavailable storage.
+            pub async fn read_shared_sync_versions(
+                &self, vault: VaultId, access: SharedVaultAccess<'_>, object: ObjectId, limits: SyncReadLimits,
+            ) -> Result<Vec<SyncChange>, SyncStoreError> {
+                let mut tx = self.pool.begin_with($begin).await?;
+                Self::authorize_shared_data_tx(&mut tx, vault, access).await?;
+                crate::sync::$lock_data(&mut tx, vault).await?;
+                let history = crate::sync::read::$versions(&mut tx, vault, object, Some(limits)).await?;
+                Self::recheck_shared_device_tx(&mut tx, access).await?;
+                tx.commit().await?;
+                Ok(history)
+            }
             /// Create a Shared vault and its creator admission with audited authority evidence.
             ///
             /// The caller supplies its original verified sync-write Device principal and
@@ -788,8 +931,12 @@ shared_vaults!(
     "BEGIN IMMEDIATE",
     lock_sqlite,
     sqlite_actor,
+    sqlite_principal,
     append_audit_event_in_transaction,
-    sqlite_shared_quota
+    sqlite_shared_quota,
+    sqlite_page_in_transaction,
+    sqlite_versions_in_transaction,
+    lock_vault
 );
 shared_vaults!(
     PostgresStore,
@@ -797,6 +944,10 @@ shared_vaults!(
     "BEGIN",
     lock_postgres,
     postgres_actor,
+    postgres_principal,
     append_audit_event_in_postgres_transaction,
-    postgres_shared_quota
+    postgres_shared_quota,
+    postgres_page_in_transaction,
+    postgres_versions_in_transaction,
+    lock_vault_postgres
 );
