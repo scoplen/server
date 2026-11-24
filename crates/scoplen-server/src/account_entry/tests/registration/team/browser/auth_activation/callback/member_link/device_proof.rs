@@ -135,9 +135,18 @@ impl ProofRequest {
         let cookie = reply.header("set-cookie").unwrap().split(';').next().unwrap();
         let name = cookie.split_once('=').unwrap().0;
         assert!(name.starts_with("__Host-spl-auth-proof-"));
-        let redirect = provider
-            .navigate(std::str::from_utf8(started.authorization_url.as_bytes()).unwrap())
-            .await;
+        let authorization_url = std::str::from_utf8(started.authorization_url.as_bytes()).unwrap();
+        let request = url::Url::parse(authorization_url).unwrap();
+        let requested: Vec<_> = request
+            .query_pairs()
+            .filter(|(key, _)| key == "max_age")
+            .map(|(_, value)| value)
+            .collect();
+        let sample = 1_700_000_000;
+        let expected =
+            scoplen_api::auth_device_proof::proof_expiry(sample, sample, sample).unwrap() - sample;
+        assert_eq!(requested, [expected.to_string()]);
+        let redirect = provider.navigate(authorization_url).await;
         let target = format!("{}?{}", redirect.path(), redirect.query().unwrap());
         check_callback(&visit(tls, &target, cookie).await, Some(name));
         check_callback(&visit(tls, &target, cookie).await, None);

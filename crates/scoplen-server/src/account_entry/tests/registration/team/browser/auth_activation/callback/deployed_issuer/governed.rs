@@ -2,7 +2,6 @@
 //! Real issuer acceptance for an optional team SSH policy.
 
 use scoplen_api::{
-    auth_device_proof::{DeviceProofAttempt, DeviceProofStarted},
     auth_governance::{GovernanceSetting, GovernanceStatus},
     certificate::CertificateIssuanceResponse,
     sync::SyncVaultKeysResponse,
@@ -121,45 +120,7 @@ async fn link_device(
     assert_eq!(confirmed.status, 201);
     let link =
         MemberLink::from_http_json(&confirmed.body, membership, metadata(&confirmed)).unwrap();
-    let organization = membership.organization_id;
-    let reply =
-        send(tls, browser, "GET", &format!("/api/v1/orgs/{organization}/auth-link"), &[], &[])
-            .await;
-    let connection = SelfLinkStatus::from_http_json(&reply.body, membership, metadata(&reply))
-        .unwrap()
-        .connection
-        .unwrap();
-    let root = format!("/api/v1/orgs/{organization}/auth-proof/attempts");
-    let reply = send(
-        tls,
-        browser,
-        "POST",
-        &root,
-        &start_headers(("If-Match", &connection.etag())),
-        json!({"device_id": device}).to_string().as_bytes(),
-    )
-    .await;
-    assert_eq!(reply.status, 201);
-    let started = DeviceProofStarted::from_http_json(
-        &reply.body,
-        membership,
-        device,
-        link.id,
-        &connection,
-        metadata(&reply),
-    )
-    .unwrap();
-    let cookie =
-        reply.header("set-cookie").expect("device proof cookie").split(';').next().unwrap();
-    verify_callback(tls, issuer, login, &started.authorization_url, cookie).await;
-    let path = format!("{root}/{}", started.proof.attempt.id);
-    let verified = send(tls, browser, "GET", &path, &[], &[]).await;
-    assert_eq!(verified.status, 200);
-    let verified =
-        DeviceProofAttempt::from_http_json(&verified.body, &started.proof, metadata(&verified))
-            .unwrap();
-    assert_eq!(verified.attempt.status, DraftLoginStatus::Verified);
-    assert!(verified.proof_expires_at.is_some());
+    verify_device_proof(tls, issuer, login, browser, &link, device).await;
 }
 
 async fn enable(

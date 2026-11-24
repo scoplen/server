@@ -32,6 +32,7 @@ use scoplen_store::{
         },
     },
 };
+use url::Url;
 use uuid::Uuid;
 
 use super::{
@@ -221,10 +222,13 @@ async fn start(
     let navigate = |target: &scoplen_api::auth_connection::ConnectionTarget,
                     provider: &DraftLoginProvider| {
         issuer = Some(target.issuer.clone());
+        let mut endpoint = Url::parse(&provider.authorization_endpoint)
+            .map_err(|_| StoreError::StorageUnavailable)?;
+        endpoint.query_pairs_mut().append_pair("max_age", "43200");
         authorization_url(
             &state.origin,
             &target.issuer,
-            &provider.authorization_endpoint,
+            endpoint.as_str(),
             target.client_id.as_bytes(),
             &verifier,
             &state_value,

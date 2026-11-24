@@ -8,6 +8,7 @@ use scoplen_api::auth_connection::ConnectionResource;
 use scoplen_api::auth_connection_draft::test_login::{
     DraftLoginAttempt, DraftLoginCredentials, DraftLoginStarted, DraftLoginStatus,
 };
+use scoplen_api::auth_device_proof::{DeviceProofAttempt, DeviceProofStarted};
 use scoplen_api::member_link::{LinkMembership, MemberLink, SelfLinkStatus};
 use serde::Deserialize;
 use serde_json::json;
@@ -81,14 +82,23 @@ impl IssuerFixture {
         let issuer = url::Url::parse(&self.issuer).expect("parse configured issuer");
         assert_eq!(endpoint.origin(), issuer.origin());
         let origin = issuer.origin().ascii_serialization();
-        let payload: std::collections::BTreeMap<_, _> =
-            endpoint.query_pairs().into_owned().collect();
         let base = format!("{origin}/v1/auth/oidc-interactions");
+        let authorization = client
+            .get(endpoint)
+            .send()
+            .await
+            .unwrap_or_else(|_| panic!("start the standard Auth authorization"));
+        assert_eq!(authorization.status().as_u16(), 200);
+        let authorization = authorization.bytes().await.expect("read authorization");
+        let authorization: serde_json::Value =
+            serde_json::from_slice(&authorization).expect("decode authorization");
+        let request_id =
+            authorization["request_id"].as_str().expect("authorization request handle");
         let start = client
-            .post(&base)
+            .post(format!("{base}/from-authorization"))
             .header(header::ORIGIN, &origin)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&payload).unwrap())
+            .body(serde_json::to_vec(&json!({"request_id": request_id})).unwrap())
             .send()
             .await
             .unwrap_or_else(|_| panic!("start the Auth browser interaction"));
@@ -375,6 +385,15 @@ async fn link_member(
             .link,
         Some(link.clone())
     );
+    verify_device_proof(
+        tls,
+        fixture,
+        login_fixture,
+        &original,
+        &link,
+        member.registration.payload.device_id,
+    )
+    .await;
     let removed = send(
         tls,
         &original,
@@ -387,6 +406,56 @@ async fn link_member(
     assert_eq!(removed.status, 204);
     assert_eq!(f.count("SELECT count(*) FROM organization_auth_links").await, 0);
     assert_eq!(current_team(f, &member, org).await.membership.id, membership.membership_id);
+}
+
+async fn verify_device_proof(
+    tls: &TlsFixture,
+    issuer: &IssuerFixture,
+    login: &LoginFixture,
+    browser: &Browser,
+    link: &MemberLink,
+    device: Uuid,
+) {
+    let membership = link.membership;
+    let organization = membership.organization_id;
+    let reply =
+        send(tls, browser, "GET", &format!("/api/v1/orgs/{organization}/auth-link"), &[], &[])
+            .await;
+    let connection = SelfLinkStatus::from_http_json(&reply.body, membership, metadata(&reply))
+        .unwrap()
+        .connection
+        .unwrap();
+    let root = format!("/api/v1/orgs/{organization}/auth-proof/attempts");
+    let reply = send(
+        tls,
+        browser,
+        "POST",
+        &root,
+        &start_headers(("If-Match", &connection.etag())),
+        json!({"device_id": device}).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(reply.status, 201);
+    let started = DeviceProofStarted::from_http_json(
+        &reply.body,
+        membership,
+        device,
+        link.id,
+        &connection,
+        metadata(&reply),
+    )
+    .unwrap();
+    let cookie =
+        reply.header("set-cookie").expect("device proof cookie").split(';').next().unwrap();
+    verify_callback(tls, issuer, login, &started.authorization_url, cookie).await;
+    let path = format!("{root}/{}", started.proof.attempt.id);
+    let verified = send(tls, browser, "GET", &path, &[], &[]).await;
+    assert_eq!(verified.status, 200);
+    let verified =
+        DeviceProofAttempt::from_http_json(&verified.body, &started.proof, metadata(&verified))
+            .unwrap();
+    assert_eq!(verified.attempt.status, DraftLoginStatus::Verified);
+    assert!(verified.proof_expires_at.is_some());
 }
 
 #[tokio::test]

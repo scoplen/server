@@ -289,7 +289,10 @@ fn browser_routes(
         )
         .route(
             "/tenant/authorize",
-            get(move |Query(params): Query<BTreeMap<String, String>>| {
+            get(move |Query(mut params): Query<BTreeMap<String, String>>| {
+                if let Some(age) = params.remove("max_age") {
+                    assert_eq!(age, "43200");
+                }
                 assert_eq!(params.len(), 8);
                 assert_eq!(params["redirect_uri"], redirect);
                 assert_eq!(params["response_type"], "code");
