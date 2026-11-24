@@ -287,9 +287,9 @@ jobs:
         run: cargo test -p scoplen-store --test sync --features postgres-integration
       - name: Check PostgreSQL authenticated sync router
         run: cargo test -p scoplen-sync --test postgres_http --features postgres-integration
-      - name: Check Shared vault creation and audit transactions on both stores
+      - name: Check Shared vault creation, audit transactions and teammate key reads on both stores
         run: >-
-          cargo test --locked -p scoplen-store --test shared_vault_creation
+          cargo test --locked -p scoplen-store --test shared_vault_creation --test teammate_key_publication
           --features postgres-integration -- --test-threads=1
       - name: Check native Shared vault credential and key lifecycle on both stores
         run: >-
