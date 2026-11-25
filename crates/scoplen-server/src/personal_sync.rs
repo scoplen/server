@@ -963,16 +963,16 @@ mod tests {
     }
 
     async fn issue_token(address: SocketAddr, device: Uuid) -> String {
+        issue_token_via(device, async |path, body| {
+            http(address, "POST", path, body, &[("Content-Type", "application/json")]).await
+        })
+        .await
+    }
+
+    async fn issue_token_via(device: Uuid, post: impl AsyncFn(&str, &[u8]) -> Reply) -> String {
         let challenge_body =
             AuthChallengeRequest::new(device).expect("challenge request").to_json().expect("JSON");
-        let challenge = http(
-            address,
-            "POST",
-            "/api/v1/auth/challenge",
-            challenge_body.as_bytes(),
-            &[("Content-Type", "application/json")],
-        )
-        .await;
+        let challenge = post("/api/v1/auth/challenge", challenge_body.as_bytes()).await;
         assert_eq!(challenge.status, 200);
         let challenge = AuthChallengeResponse::from_json(
             std::str::from_utf8(&challenge.body).expect("JSON body"),
@@ -986,14 +986,7 @@ mod tests {
         .expect("device request")
         .to_json()
         .expect("JSON");
-        let response = http(
-            address,
-            "POST",
-            "/api/v1/auth/device",
-            request.as_bytes(),
-            &[("Content-Type", "application/json")],
-        )
-        .await;
+        let response = post("/api/v1/auth/device", request.as_bytes()).await;
         assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
         AuthTokenResponse::from_json(std::str::from_utf8(&response.body).expect("JSON"))
             .expect("token")
