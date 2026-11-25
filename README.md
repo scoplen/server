@@ -1318,8 +1318,10 @@ cargo test -p scoplen-server --lib --features postgres-integration deployed_issu
 
 The cases exercise the public Auth interaction API and Scoplen's mounted callback. The
 original browser family verifies a draft test before explicitly activating the connection.
-The cases then cover member-controlled linking and unlinking, native Account and Device
-access, JWKS and retired endpoint boundaries on SQLite and PostgreSQL. Hosted login
+The cases then cover member-controlled linking and unlinking. The Owner suspends the verified
+connection, recovers the same result in the original browser family, and confirms a separate
+family can read the current revision without replaying its receipt. Native Account and Device
+access, JWKS and retired endpoint boundaries are checked on SQLite and PostgreSQL. Hosted login
 navigation and the full managed-access profile have separate acceptance.
 
 The SQLite database is `scoplen.sqlite` in `server.data_dir`; migrations run before SQLite-backed

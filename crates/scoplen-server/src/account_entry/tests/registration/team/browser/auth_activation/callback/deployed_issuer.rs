@@ -225,9 +225,41 @@ async fn activation(
     verify_callback(&tls, fixture, login_fixture, &start.authorization_url, cookie).await;
     let installed =
         confirm(&tls, &browser, &start.attempt, condition, &Uuid::now_v7().to_string()).await;
-    assert_eq!(connection(&installed, org, ConnectionStatus::Active).target, target);
+    let active = connection(&installed, org, ConnectionStatus::Active);
+    assert_eq!(active.target, target);
     link_member(f, &tls, fixture, member_login, &owner, org).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
+
+    let other_family = login(f, &owner.registration).await;
+    let path = format!("/api/v1/orgs/{org}/auth-connection");
+    let suspension = format!("{path}/suspend");
+    let key = Uuid::now_v7().to_string();
+    let tag = active.etag();
+    let headers =
+        [("Origin", ORIGIN), ("If-Match", tag.as_str()), ("Idempotency-Key", key.as_str())];
+    let audits = f.count("SELECT count(*) FROM audit_events").await;
+    let receipts = f.count("SELECT count(*) FROM organization_auth_connection_receipts").await;
+    let reply = send(&tls, &browser, "POST", &suspension, &headers, &[]).await;
+    let suspended = connection(&reply, org, ConnectionStatus::Suspended);
+    assert_ne!(suspended.id, active.id);
+    assert_eq!(suspended.target, target);
+    let recovery = send(&tls, &browser, "POST", &suspension, &headers, &[]).await;
+    assert_eq!(connection(&recovery, org, ConnectionStatus::Suspended), suspended);
+    assert_eq!(recovery.body, reply.body);
+    send(&tls, &other_family, "POST", &suspension, &headers, &[]).await.problem(
+        409,
+        "organization.conflict",
+        false,
+    );
+    let current = send(&tls, &other_family, "GET", &path, &[], &[]).await;
+    assert_eq!(connection(&current, org, ConnectionStatus::Suspended), suspended);
+    assert_eq!(f.count("SELECT count(*) FROM audit_events").await, audits + 1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM organization_auth_connection_receipts").await,
+        receipts + 1
+    );
+    assert_eq!(f.count("SELECT count(*) FROM organization_auth_connections WHERE status='suspended' AND credential IS NULL AND provider IS NULL AND trust_fingerprint IS NULL").await, 1);
+    assert_native_identity_boundary(&tls, &owner, &other_family, org, native).await;
 }
 
 async fn test_draft_login(
