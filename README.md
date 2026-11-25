@@ -487,6 +487,11 @@ before activating or replacing the connection. The original password sign-in mus
 be within five minutes when starting and confirming. The active revision remains in use
 until the Owner confirms the verified replacement.
 
+For a different issuer, have the deployment operator admit its HTTPS origin and CA,
+then register the callback generated for that exact issuer. A confirmed change of issuer,
+client ID or selected Auth Space retires existing external links. Members keep their native
+team access and can verify a new link using the flow below.
+
 Review and confirm **Suspend connection** to pause an active revision. If activation or
 suspension reports an unconfirmed result, keep the initiating tab open and choose
 **Recover original result** while the original session remains eligible. Use **Read
@@ -1302,20 +1307,20 @@ as CI does; both Personal suites use the same test deployment key and may share 
 Operator HTTP quota fixtures set both the exhausted count and a fresh full window, clearing
 failure cooldowns so quota-before-parsing assertions remain valid across minute boundaries.
 
-The D-164 deployed-issuer acceptance cases use a disposable Plystra Auth deployment over
-certificate-verified HTTPS. Register two distinct confidential human-login clients for
-Scoplen's issuer-specific callback with the test router origin `https://example.com`. Prepare distinct
-disposable password Accounts for each store's administrator and invited member.
-Pass the path of a private JSON fixture in `SCOPLEN_ACCEPTANCE_ISSUER_FIXTURE`. It carries
-`issuer`, `ca_certificate` (PEM path), `outage_marker` (an unused path in the fixture's
-private directory), `allowed_address` (CIDR), `space_id`, `client_id`,
-`client_secret`, `replacement_client_id`, `replacement_client_secret`, and
-`sqlite_login`, `sqlite_member_login`, `postgres_login` and
-`postgres_member_login`, each with `email` and `password`.
+The D-164 deployed-issuer acceptance cases use disposable Plystra Auth deployments over
+certificate-verified HTTPS. Register a confidential human-login client for each issuer's
+exact Scoplen callback with the test router origin `https://example.com`.
+Pass the path of a private JSON fixture in `SCOPLEN_ACCEPTANCE_ISSUER_FIXTURE`.
+Its `primary` and `replacement` objects each carry `issuer`, `ca_certificate` (PEM path),
+`allowed_address` (CIDR), `space_id`, `client_id`, `client_secret`, and `sqlite` and `postgres`
+objects. Each store's object contains distinct `owner` and `member` password Accounts,
+each with `email` and `password`. Supply two independently deployed issuers for cross-issuer
+acceptance. To exercise same-issuer replacement, use distinct clients and test Accounts on one issuer.
 Use an owned disposable database in `SCOPLEN_TEST_DATABASE_URL`.
 
-Run the disposable issuer under a fixture supervisor. When the test creates the outage
-marker, stop that issuer and make its discovery endpoint unreachable or return 502/503.
+Set `outage_marker` to an unused path in the fixture's private directory. Run the replacement
+issuer under a fixture supervisor. When the test creates the outage marker, stop that issuer
+and make its discovery endpoint unreachable or return 502/503.
 When the marker is removed, restart the same issuer with its original address, TLS
 configuration and database. The tests wait for both transitions.
 
@@ -1325,10 +1330,11 @@ cargo test -p scoplen-server --lib --features postgres-integration deployed_issu
 
 The cases exercise the public Auth interaction API and Scoplen's mounted callback. The
 original browser family verifies a draft test before explicitly activating the connection.
-The Owner verifies the second client while the original revision remains active, confirms
-the replacement, and retrieves the original activation receipt without changing the current
-connection. The cases then cover member-controlled linking and unlinking. The Owner suspends the verified
-connection during the issuer outage, recovers the same result in the original browser family,
+The Owner verifies the second client while the original revision and member link remain active,
+then confirms the replacement. The member retains native access and can link a new identity.
+The Owner retrieves the original activation receipt and verifies the replacement remains current.
+The member explicitly unlinks the new identity. The Owner suspends the connection during the
+replacement issuer outage, recovers the same result in the original browser family,
 and confirms a separate family can read the current revision without replaying its receipt.
 A fresh native Account login, Device access, scoped audit, JWKS and retired endpoint boundaries
 are checked during the outage on SQLite and PostgreSQL. Hosted login

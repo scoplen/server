@@ -20,26 +20,33 @@ use crate::{EnterpriseIdentitySettings, TrustedIssuerSettings};
 
 #[derive(Deserialize)]
 struct IssuerFixture {
+    primary: DeployedIssuer,
+    replacement: DeployedIssuer,
+    outage_marker: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct DeployedIssuer {
     issuer: String,
     ca_certificate: PathBuf,
-    outage_marker: PathBuf,
     allowed_address: String,
     space_id: String,
     client_id: String,
     client_secret: String,
-    replacement_client_id: String,
-    replacement_client_secret: String,
-    sqlite_login: LoginFixture,
-    sqlite_member_login: LoginFixture,
-    postgres_login: LoginFixture,
-    postgres_member_login: LoginFixture,
+    sqlite: IssuerLogins,
+    postgres: IssuerLogins,
 }
 
-impl Drop for IssuerFixture {
+impl Drop for DeployedIssuer {
     fn drop(&mut self) {
         self.client_secret.zeroize();
-        self.replacement_client_secret.zeroize();
     }
+}
+
+#[derive(Deserialize)]
+struct IssuerLogins {
+    owner: LoginFixture,
+    member: LoginFixture,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +75,36 @@ impl IssuerFixture {
             .expect("set the disposable issuer fixture path");
         let bytes = Zeroizing::new(std::fs::read(path).expect("read the issuer fixture"));
         serde_json::from_slice(&bytes).expect("parse the issuer fixture")
+    }
+
+    async fn interrupt_issuer(&self) -> IssuerOutage<'_> {
+        self.replacement.wait_for_issuer(true).await;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.outage_marker)
+            .expect("request interruption of the disposable issuer");
+        let outage = IssuerOutage(&self.outage_marker);
+        self.replacement.wait_for_issuer(false).await;
+        outage
+    }
+}
+
+impl DeployedIssuer {
+    fn trust(&self) -> TrustedIssuerSettings {
+        TrustedIssuerSettings {
+            issuer: self.issuer.clone(),
+            addresses: vec![self.allowed_address.clone()],
+            ca_certificate: Some(self.ca_certificate.clone()),
+        }
+    }
+
+    fn target(&self) -> ConnectionTarget {
+        ConnectionTarget {
+            issuer: self.issuer.clone(),
+            client_id: self.client_id.clone(),
+            space_id: self.space_id.clone(),
+        }
     }
 
     fn https_client(&self) -> Client {
@@ -101,18 +138,6 @@ impl IssuerFixture {
         })
         .await
         .expect("disposable issuer did not reach the requested availability");
-    }
-
-    async fn interrupt_issuer(&self) -> IssuerOutage<'_> {
-        self.wait_for_issuer(true).await;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.outage_marker)
-            .expect("request interruption of the disposable issuer");
-        let outage = IssuerOutage(&self.outage_marker);
-        self.wait_for_issuer(false).await;
-        outage
     }
 
     // Drive Auth's public same-origin interaction API until the hosted pages are available.
@@ -197,7 +222,7 @@ async fn interaction_data(response: reqwest::Response) -> serde_json::Value {
 
 async fn verify_callback(
     tls: &TlsFixture,
-    fixture: &IssuerFixture,
+    fixture: &DeployedIssuer,
     login: &LoginFixture,
     authorization_url: &SecretVec,
     cookie: &str,
@@ -217,19 +242,20 @@ async fn verify_callback(
 async fn activation(
     f: &Fixture,
     fixture: &IssuerFixture,
-    login_fixture: &LoginFixture,
-    member_login: &LoginFixture,
+    primary_logins: &IssuerLogins,
+    replacement_logins: &IssuerLogins,
 ) {
-    fixture.wait_for_issuer(true).await;
+    let primary = &fixture.primary;
+    let next = &fixture.replacement;
+    primary.wait_for_issuer(true).await;
+    next.wait_for_issuer(true).await;
+    let mut trusted_issuers = vec![primary.trust()];
+    if primary.issuer != next.issuer {
+        trusted_issuers.push(next.trust());
+    }
     let tls = TlsFixture::start_with_enterprise_identity(
         f,
-        EnterpriseIdentitySettings {
-            trusted_issuers: vec![TrustedIssuerSettings {
-                issuer: fixture.issuer.clone(),
-                addresses: vec![fixture.allowed_address.clone()],
-                ca_certificate: Some(fixture.ca_certificate.clone()),
-            }],
-        },
+        EnterpriseIdentitySettings { trusted_issuers },
     )
     .await;
     let owner = actor(f, "deployed-issuer-owner").await;
@@ -237,32 +263,38 @@ async fn activation(
     let native = create_team(f, &owner).await.id;
     let browser = login(f, &owner.registration).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
-    let draft = save_draft(&tls, &browser, org, &fixture.issuer).await;
-    test_draft_login(f, &tls, fixture, member_login, &owner, &browser, &draft).await;
+    let draft = save_draft(&tls, &browser, org, &primary.issuer).await;
+    test_draft_login(f, &tls, primary, &primary_logins.member, &owner, &browser, &draft).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
-    let target = ConnectionTarget {
-        issuer: fixture.issuer.clone(),
-        client_id: fixture.client_id.clone(),
-        space_id: fixture.space_id.clone(),
-    };
+    let target = primary.target();
     let (start, cookie) = start_deployed_activation(
         &tls,
         &browser,
         &draft,
         &target,
-        &fixture.client_secret,
+        &primary.client_secret,
         ExpectedRevision::Empty,
     )
     .await;
     let condition = ("If-None-Match", "*");
-    verify_callback(&tls, fixture, login_fixture, &start.authorization_url, &cookie).await;
+    verify_callback(&tls, primary, &primary_logins.owner, &start.authorization_url, &cookie).await;
     let original_key = Uuid::now_v7().to_string();
     let installed = confirm(&tls, &browser, &start.attempt, condition, &original_key).await;
     let active = connection(&installed, org, ConnectionStatus::Active);
     assert_eq!(active.target, target);
 
-    let replacement =
-        replace_deployed_connection(&tls, fixture, login_fixture, &browser, &draft, &active).await;
+    let member = invite_linked_member(f, &owner, org).await;
+    let linked = link_member(f, &tls, primary, &primary_logins.member, &member, org).await;
+    let replacement = replace_deployed_connection(
+        &tls,
+        next,
+        &replacement_logins.owner,
+        &browser,
+        &draft,
+        &active,
+        &linked,
+    )
+    .await;
     let receipt = confirm(&tls, &browser, &start.attempt, condition, &original_key).await;
     assert_eq!(connection(&receipt, org, ConnectionStatus::Active), active);
     let path = format!("/api/v1/orgs/{org}/auth-connection");
@@ -274,7 +306,11 @@ async fn activation(
         ),
         replacement
     );
-    link_member(f, &tls, fixture, member_login, &owner, org).await;
+    assert!(read_member_link(&tls, &linked.browser, linked.membership).await.is_none());
+    assert_eq!(current_team(f, &member, org).await.membership.id, linked.membership.membership_id);
+    let relinked = link_member(f, &tls, next, &replacement_logins.member, &member, org).await;
+    assert_eq!(relinked.membership, linked.membership);
+    unlink_member(&tls, &relinked).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
     suspend_after_outage(f, &tls, fixture, &owner, &browser, &replacement, native).await;
 }
@@ -337,25 +373,44 @@ async fn start_deployed_activation(
 
 async fn replace_deployed_connection(
     tls: &TlsFixture,
-    fixture: &IssuerFixture,
+    fixture: &DeployedIssuer,
     login: &LoginFixture,
     browser: &Browser,
     draft: &DraftResource,
     previous: &ConnectionResource,
+    linked: &LinkedMember,
 ) -> ConnectionResource {
     let org = previous.organization_id;
-    let replacement = ConnectionTarget {
-        issuer: fixture.issuer.clone(),
-        client_id: fixture.replacement_client_id.clone(),
-        space_id: fixture.space_id.clone(),
+    let replacement = fixture.target();
+    assert_ne!(replacement, previous.target);
+    let new_draft;
+    let draft = if replacement.issuer == draft.issuer {
+        draft
+    } else {
+        let path = format!("/api/v1/orgs/{org}/auth-connection-draft");
+        let cancelled = send(
+            tls,
+            browser,
+            "DELETE",
+            &path,
+            &[
+                ("Origin", ORIGIN),
+                ("If-Match", &draft.etag()),
+                ("Idempotency-Key", &Uuid::now_v7().to_string()),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(cancelled.status, 204);
+        new_draft = save_draft(tls, browser, org, &replacement.issuer).await;
+        &new_draft
     };
-    assert_ne!(replacement.client_id, previous.target.client_id);
     let (start, cookie) = start_deployed_activation(
         tls,
         browser,
         draft,
         &replacement,
-        &fixture.replacement_client_secret,
+        &fixture.client_secret,
         ExpectedRevision::Current(previous.id),
     )
     .await;
@@ -363,6 +418,10 @@ async fn replace_deployed_connection(
     let path = format!("/api/v1/orgs/{org}/auth-connection");
     let current = send(tls, browser, "GET", &path, &[], &[]).await;
     assert_eq!(&connection(&current, org, ConnectionStatus::Active), previous);
+    assert_eq!(
+        read_member_link(tls, &linked.browser, linked.membership).await.as_ref(),
+        Some(&linked.link)
+    );
     let etag = previous.etag();
     let installed =
         confirm(tls, browser, &start.attempt, ("If-Match", &etag), &Uuid::now_v7().to_string())
@@ -394,6 +453,9 @@ async fn suspend_after_outage(
     let audits = f.count("SELECT count(*) FROM audit_events").await;
     let receipts = f.count("SELECT count(*) FROM organization_auth_connection_receipts").await;
     let outage = fixture.interrupt_issuer().await;
+    if fixture.primary.issuer != fixture.replacement.issuer {
+        fixture.primary.wait_for_issuer(true).await;
+    }
     let reply = send(tls, browser, "POST", &suspension, &headers, &[]).await;
     let suspended = connection(&reply, org, ConnectionStatus::Suspended);
     assert_ne!(suspended.id, active.id);
@@ -422,29 +484,31 @@ async fn suspend_after_outage(
         owner.registration.payload.account_id,
         Uuid::from_bytes(family),
         &[
-            &fixture.issuer,
-            &fixture.client_id,
-            &fixture.client_secret,
-            &fixture.replacement_client_id,
-            &fixture.replacement_client_secret,
-            &fixture.space_id,
-            &fixture.sqlite_login.email,
-            &fixture.sqlite_member_login.email,
-            &fixture.postgres_login.email,
-            &fixture.postgres_member_login.email,
+            &fixture.primary.issuer,
+            &fixture.primary.client_id,
+            &fixture.primary.client_secret,
+            &fixture.primary.space_id,
+            &fixture.replacement.issuer,
+            &fixture.replacement.client_id,
+            &fixture.replacement.client_secret,
+            &fixture.replacement.space_id,
+            &fixture.replacement.sqlite.owner.email,
+            &fixture.replacement.sqlite.member.email,
+            &fixture.replacement.postgres.owner.email,
+            &fixture.replacement.postgres.member.email,
         ],
     );
     let fresh_browser = login(f, &owner.registration).await;
     assert_native_identity_boundary(tls, owner, &fresh_browser, org, native).await;
-    fixture.wait_for_issuer(false).await;
+    fixture.replacement.wait_for_issuer(false).await;
     drop(outage);
-    fixture.wait_for_issuer(true).await;
+    fixture.replacement.wait_for_issuer(true).await;
 }
 
 async fn test_draft_login(
     f: &Fixture,
     tls: &TlsFixture,
-    fixture: &IssuerFixture,
+    fixture: &DeployedIssuer,
     login_fixture: &LoginFixture,
     owner: &Actor,
     browser: &Browser,
@@ -514,14 +578,7 @@ async fn test_draft_login(
     assert_eq!(f.revision(org).await, team_revision);
 }
 
-async fn link_member(
-    f: &Fixture,
-    tls: &TlsFixture,
-    fixture: &IssuerFixture,
-    login_fixture: &LoginFixture,
-    owner: &Actor,
-    org: Uuid,
-) {
+async fn invite_linked_member(f: &Fixture, owner: &Actor, org: Uuid) -> Actor {
     let member = actor(f, "deployed-issuer-member").await;
     let (invitation, password, _, _) = issue(f, owner, &member, org, vec![TeamRole::Member]).await;
     let accept = format!("/api/v1/orgs/{org}/invitations/{}/accept", invitation.id);
@@ -533,9 +590,26 @@ async fn link_member(
             .status,
         200
     );
+    member
+}
+
+struct LinkedMember {
+    browser: Browser,
+    membership: LinkMembership,
+    link: MemberLink,
+}
+
+async fn link_member(
+    f: &Fixture,
+    tls: &TlsFixture,
+    fixture: &DeployedIssuer,
+    login_fixture: &LoginFixture,
+    member: &Actor,
+    org: Uuid,
+) -> LinkedMember {
     let membership = LinkMembership {
         organization_id: org,
-        membership_id: current_team(f, &member, org).await.membership.id,
+        membership_id: current_team(f, member, org).await.membership.id,
     };
     let original = login(f, &member.registration).await;
     let other_family = login(f, &member.registration).await;
@@ -552,28 +626,34 @@ async fn link_member(
     assert_eq!(confirmed.status, 201);
     let link =
         MemberLink::from_http_json(&confirmed.body, membership, metadata(&confirmed)).unwrap();
-    let root = format!("/api/v1/orgs/{org}/auth-link");
-    let status = send(tls, &original, "GET", &root, &[], &[]).await;
+    assert_eq!(read_member_link(tls, &original, membership).await.as_ref(), Some(&link));
+    LinkedMember { browser: original, membership, link }
+}
+
+async fn read_member_link(
+    tls: &TlsFixture,
+    browser: &Browser,
+    membership: LinkMembership,
+) -> Option<MemberLink> {
+    let root = format!("/api/v1/orgs/{}/auth-link", membership.organization_id);
+    let status = send(tls, browser, "GET", &root, &[], &[]).await;
     assert_eq!(status.status, 200);
-    assert_eq!(
-        SelfLinkStatus::from_http_json(&status.body, membership, metadata(&status))
-            .unwrap()
-            .status
-            .link,
-        Some(link.clone())
-    );
+    SelfLinkStatus::from_http_json(&status.body, membership, metadata(&status)).unwrap().status.link
+}
+
+async fn unlink_member(tls: &TlsFixture, linked: &LinkedMember) {
+    let root = format!("/api/v1/orgs/{}/auth-link", linked.membership.organization_id);
     let removed = send(
         tls,
-        &original,
+        &linked.browser,
         "DELETE",
         &root,
-        &[("Origin", ORIGIN), ("If-Match", &link.etag())],
+        &[("Origin", ORIGIN), ("If-Match", &linked.link.etag())],
         &[],
     )
     .await;
     assert_eq!(removed.status, 204);
-    assert_eq!(f.count("SELECT count(*) FROM organization_auth_links").await, 0);
-    assert_eq!(current_team(f, &member, org).await.membership.id, membership.membership_id);
+    assert!(read_member_link(tls, &linked.browser, linked.membership).await.is_none());
 }
 
 #[tokio::test]
@@ -583,7 +663,7 @@ async fn sqlite_deployed_issuer_native_boundary() {
     let directory = directory();
     let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("owned SQLite");
     let f = Fixture::start(AuthBackend::Sqlite(Arc::new(store)), directory).await;
-    activation(&f, &fixture, &fixture.sqlite_login, &fixture.sqlite_member_login).await;
+    activation(&f, &fixture, &fixture.primary.sqlite, &fixture.replacement.sqlite).await;
     f.close().await;
 }
 
@@ -594,7 +674,7 @@ async fn postgres_deployed_issuer_native_boundary() {
     let fixture = IssuerFixture::load();
     let (store, admin, schema, _) = crate::account_entry::tests::postgres_fixture().await;
     let f = Fixture::start(AuthBackend::Postgres(Arc::new(store)), directory()).await;
-    activation(&f, &fixture, &fixture.postgres_login, &fixture.postgres_member_login).await;
+    activation(&f, &fixture, &fixture.primary.postgres, &fixture.replacement.postgres).await;
     f.close().await;
     crate::account_entry::tests::postgres_cleanup(admin, schema).await;
 }
