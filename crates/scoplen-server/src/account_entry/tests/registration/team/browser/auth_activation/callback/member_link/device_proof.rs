@@ -211,7 +211,8 @@ async fn device_proof_lifecycle(f: &Fixture) {
     );
     let certificate = CertificateCase::setup(f, &owner, org.id, true).await;
     certificate.issue(&tls, &owner).await.problem(403, "policy.denied", false);
-    let (second_key, second_token) = admit_test_device(f.address, &owner.registration).await;
+    let (second_device, second_key, second_token) =
+        admit_test_device(f.address, &owner.registration).await;
 
     let (unverified, path) = request.complete(&tls, &browser, &other, &provider).await;
     let failed = send(&tls, &browser, "GET", &path, &[], &[]).await;
@@ -240,6 +241,37 @@ async fn device_proof_lifecycle(f: &Fixture) {
     let issued = user_ca::issued(&certificate.issue(&tls, &owner).await);
     user_ca::verify(&issued, &certificate.request, &certificate.ca, &owner, org.id, 1);
     assert_eq!(user_ca::issued(&certificate.issue(&tls, &owner).await), issued);
+    let second_request = ProofRequest { device: second_device, ..request };
+    let (second_started, second_path) =
+        second_request.complete(&tls, &browser, &other, &provider).await;
+    let second_proof = send(&tls, &browser, "GET", &second_path, &[], &[]).await;
+    let second_proof = DeviceProofAttempt::from_http_json(
+        &second_proof.body,
+        &second_started.proof,
+        metadata(&second_proof),
+    )
+    .unwrap();
+    assert_eq!(second_proof.attempt.status, DraftLoginStatus::Verified);
+    assert_eq!(f.count("SELECT count(*) FROM organization_auth_device_proofs").await, 2);
+    let second_operation = Uuid::now_v7();
+    let second = user_ca::issued(
+        &issue(&tls, &second_key, &second_token, org.id, second_operation, &certificate.request)
+            .await,
+    );
+    second.validate_request_subject(&certificate.request).unwrap();
+    let certificate_for_second = ssh_key::Certificate::from_openssh(&second.certificate).unwrap();
+    certificate_for_second.verify_signature().unwrap();
+    assert_eq!(
+        certificate_for_second.signature_key(),
+        ssh_key::PublicKey::from_openssh(&certificate.ca.public_key).unwrap().key_data()
+    );
+    assert_eq!(
+        certificate_for_second.key_id(),
+        format!(
+            "spl:{}:{}:{second_device}:{}",
+            org.id, owner.registration.payload.account_id, second.id
+        )
+    );
     let untrusted = TlsFixture::start(f).await;
     certificate.issue(&untrusted, &owner).await.problem(403, "policy.denied", false);
     f.execute("UPDATE organization_auth_device_proofs SET authenticated_at_ms=authenticated_at_ms-1000,expires_at_ms=expires_at_ms-1000").await;
@@ -273,7 +305,10 @@ async fn device_proof_lifecycle(f: &Fixture) {
     );
     assert_eq!(f.count("SELECT count(*) FROM organization_auth_device_proofs").await, 0);
     certificate.issue(&tls, &owner).await.problem(403, "policy.denied", false);
-    assert_eq!(f.count("SELECT count(*) FROM organization_user_certificates").await, 1);
+    issue(&tls, &second_key, &second_token, org.id, second_operation, &certificate.request)
+        .await
+        .problem(403, "policy.denied", false);
+    assert_eq!(f.count("SELECT count(*) FROM organization_user_certificates").await, 2);
     let native_org = create_team(f, &owner).await;
     let native = CertificateCase::setup(f, &owner, native_org.id, false).await;
     let issued = user_ca::issued(&native.issue(&untrusted, &owner).await);

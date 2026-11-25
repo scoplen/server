@@ -261,13 +261,13 @@ async fn protected(
 pub(super) async fn admit_test_device(
     address: SocketAddr,
     account: &Registration,
-) -> (P256SigningKey, String) {
+) -> (Uuid, P256SigningKey, String) {
     let candidate = Candidate::new(account, &login(address, account).await, 9);
     let request = candidate.request(address, account, AccountRequestIntent::Submit).await;
     let admitted = http(address, "POST", ADMIT, &request.to_json().expect("admission"), JSON).await;
     admission_committed(&admitted, &request, 201);
     let token = authenticate(address, &candidate).await;
-    (candidate.signer, token)
+    (candidate.payload.device_id, candidate.signer, token)
 }
 
 async fn authenticate(address: SocketAddr, candidate: &Candidate) -> String {
