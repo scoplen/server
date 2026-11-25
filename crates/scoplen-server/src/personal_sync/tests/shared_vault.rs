@@ -24,6 +24,7 @@ use scoplen_crypto::{
     PasswordSecrets, SecretBytes, SecretVec, SharedObjectAuthorityContext,
     SharedVaultAuthorityContext, SharedVaultKeyWrap, SharedVaultWrapContext,
     SharedVaultWrapOperation, SharedVaultWrapParty, TeamInvitationPassword, VaultKey,
+    safety_number,
 };
 use scoplen_store::kms::{AuditCheckpointSigner as _, LocalAuditSigner};
 use scoplen_store::organizations::OrganizationStoreError;
@@ -31,9 +32,11 @@ use scoplen_store::sync::VERSION_RETENTION_DAYS;
 use scoplen_sync::http::shared_vault_candidate_router;
 
 const CREATE: &str = "/sync/v1/vaults";
+const RECIPIENT_PASSWORD: &str = "named test recipient password";
 
 struct SharedVaultHttps {
     address: SocketAddr,
+    certificate_pem: String,
     client: reqwest::Client,
     task: tokio::task::JoinHandle<()>,
 }
@@ -57,7 +60,7 @@ impl SharedVaultHttps {
         .with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], key)
         .expect("team listener certificate");
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("team HTTPS listener");
         let address = listener.local_addr().expect("team HTTPS address");
@@ -88,7 +91,7 @@ impl SharedVaultHttps {
                 }
             }
         });
-        Self { address, client, task }
+        Self { address, certificate_pem: cert.pem(), client, task }
     }
 
     async fn team_request(
@@ -224,7 +227,7 @@ fn named_account(
     let secrets = PasswordSecrets::create(
         ORIGIN,
         username,
-        SecretVec::new(b"named test recipient password".to_vec()),
+        SecretVec::new(RECIPIENT_PASSWORD.as_bytes().to_vec()),
     )
     .expect("recipient password artifacts");
     let context = PasswordBootstrapContext::new(
@@ -292,6 +295,76 @@ enum Departure {
     LastVaultAdmin,
 }
 
+// Coordinate with an independent, explicitly invoked consumer of the public wire.
+struct LiveReader {
+    directory: PathBuf,
+    case: String,
+}
+
+impl LiveReader {
+    async fn begin(
+        server: &SharedVaultHttps,
+        storage_backend: &str,
+        departure: Departure,
+        author: &SharedVaultWrapContext,
+        recipient: &AccountRegistrationPayload,
+        audit_key: &[u8; 32],
+        object: Uuid,
+    ) -> Option<Self> {
+        let directory = std::env::var_os("SCOPLEN_LIVE_SHARED_VAULT_DIR").map(PathBuf::from)?;
+        let change = if departure == Departure::LastVaultAdmin { "writer" } else { "reader" };
+        let case = format!("{}-{change}", storage_backend.to_ascii_lowercase());
+        let fixture = Self { directory, case };
+        let mut audit = String::with_capacity(64);
+        for octet in audit_key {
+            write!(audit, "{octet:02x}").expect("audit fingerprint");
+        }
+        let writer = author.author;
+        let writer_kem = &author.recipient_kem_key;
+        let number = safety_number(
+            writer.account,
+            &writer.signing_key,
+            writer_kem,
+            recipient.account_id,
+            &recipient.account_signing_public_key,
+            &recipient.account_kem_public_key,
+        );
+        let manifest = serde_json::json!({
+            "disposable": true, "loopback": server.address, "certificate_pem": server.certificate_pem,
+            "username": recipient.username, "password": RECIPIENT_PASSWORD, "account": recipient.account_id,
+            "organization": author.organization, "vault": author.vault, "object": object,
+            "writer": writer.account, "writer_membership": writer.membership,
+            "writer_signature": writer.signing_key, "writer_kem": writer_kem, "safety_number": number,
+            "audit": audit, "reader_withdrawn": departure == Departure::Recipient,
+        });
+        let staging = fixture.path("staging");
+        std::fs::write(&staging, serde_json::to_vec(&manifest).expect("test descriptor"))
+            .expect("write private test descriptor");
+        std::fs::rename(staging, fixture.path("json")).expect("publish private test descriptor");
+        fixture.wait("opened").await;
+        Some(fixture)
+    }
+
+    fn path(&self, extension: &str) -> PathBuf {
+        self.directory.join(format!("{}.{extension}", self.case))
+    }
+
+    async fn changed(self) {
+        std::fs::write(self.path("changed"), []).expect("signal committed native withdrawal");
+        self.wait("checked").await;
+    }
+
+    async fn wait(&self, marker: &str) {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while !self.path(marker).is_file() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("native reader did not reach {marker} for {}", self.case));
+    }
+}
+
 macro_rules! candidate {
     ($store:expr, $directory:expr, $backend:ident, $bootstrap:ident, $departure:expr) => {{
         'lifecycle: {
@@ -325,6 +398,12 @@ macro_rules! candidate {
         let audit = signer(directory);
         let trusted_audit = audit.verification_key();
         let backend = AuthBackend::$backend(Arc::new((*store).clone()));
+        let account_settings = crate::AccountSettings {
+            registration_enabled: false,
+            used_account_id_limit: account_id_ceiling,
+        };
+        crate::account_entry::prepare(&backend, kms.as_ref(), account_settings).await
+            .expect("prepare native account entry");
         let teams = crate::organizations::router(
             ORIGIN.into(),
             backend.clone(),
@@ -336,8 +415,12 @@ macro_rules! candidate {
             trusted_audit,
         );
         let native = PersonalSyncAuthenticator::new(backend.clone(), kms.clone(), ORIGIN.into());
+        let accounts = crate::account_entry::router(ORIGIN.into(), backend.clone(), account_settings, kms.clone())
+            .merge(crate::account_devices::router(ORIGIN.into(), backend.clone(), kms.clone()))
+            .merge(crate::account_profile::router(ORIGIN.into(), backend.clone(), kms.clone()));
         let app = shared_vault_candidate_router(Arc::new((*store).clone()), native, audit)
             .merge(crate::device_auth::router(ORIGIN.into(), backend, kms))
+            .merge(accounts)
             .merge(teams);
         let server = SharedVaultHttps::start(app).await;
         let token = server.issue_token(device).await;
@@ -431,7 +514,7 @@ macro_rules! candidate {
         let password = TeamInvitationPassword::generate().expect("test invitation password");
         let invitation = TeamInvitationCreateRequest {
             invitation_id,
-            recipient_username: named.username,
+            recipient_username: named.username.clone(),
             roles: vec![TeamRole::Member],
             password_verifier: password.verifier(ORIGIN, &organization.id, &invitation_id)
                 .expect("invitation verifier"),
@@ -750,6 +833,8 @@ macro_rules! candidate {
         let member_path = format!("{team_path}/members/{member_id}");
         let member = server.team_request(&token, "GET", &member_path, &[], &[], 200).await;
         let member = TeamMemberResource::from_json(&member).expect("current member version");
+        let live_reader = LiveReader::begin(&server, stringify!($backend), $departure,
+            &context, &named, &trusted_audit, credential.id).await;
         if $departure == Departure::LastVaultAdmin {
             let promotion = TeamMemberUpdateRequest {
                 roles: vec![TeamRole::Owner], status: TeamMemberStatus::Active,
@@ -761,6 +846,9 @@ macro_rules! candidate {
             let owner = TeamMemberResource::from_json(&owner).expect("current Owner membership");
             server.team_request(&token, "DELETE", &owner_path, &[],
                 &[("If-Match", &owner.etag)], 204).await;
+            if let Some(reader) = live_reader {
+                reader.changed().await;
+            }
 
             let read = server.device_request(&foreign, "GET", &snapshot_path, &[]).await;
             assert_eq!(read.status, 200);
@@ -802,6 +890,9 @@ macro_rules! candidate {
         }
         server.team_request(&token, "DELETE", &member_path, &[],
             &[("If-Match", &member.etag)], 204).await;
+        if let Some(reader) = live_reader {
+            reader.changed().await;
+        }
         assert_eq!(store.teammate_key_publication(&invitee, expires, organization.id, organization.membership.id).await,
             Err(OrganizationStoreError::NotFound));
         assert_eq!(store.teammate_key_publication(&principal, expires, organization.id, member_id).await,
