@@ -3,7 +3,7 @@
 
 use super::{
     Duration, FieldEntry, FieldPath, Hlc, Https, Object, OrganizationResource, Path,
-    PersonalConsumer, Result, SyncSnapshotResponse, Uuid, audit, cbor, upload, verify_team,
+    PersonalConsumer, Result, SyncSnapshotResponse, Team, Uuid, audit, cbor, upload, verify_team,
     verify_team_isolation,
 };
 
@@ -103,13 +103,44 @@ async fn select_restored_revision(
     actor.read_personal_from_original_device(https).await
 }
 
+async fn owner_team_resource(
+    https: &Https,
+    owner: &PersonalConsumer,
+    organization: Uuid,
+) -> Result<OrganizationResource> {
+    let actor = audit::native(&owner.account, &owner.first_token);
+    let path = format!("/api/v1/orgs/{organization}");
+    let reply = audit::exchange(https, actor, "GET", &path, &[], &[], 200).await?;
+    OrganizationResource::from_json(&reply.body).map_err(|_| "owner team response invalid")
+}
+
+async fn retain_team_revision(
+    https: &Https,
+    owner: &PersonalConsumer,
+    team: &mut Team,
+) -> Result<()> {
+    let updated = owner_team_resource(https, owner, team.resource.id).await?;
+    let mut expected = team.resource.clone();
+    expected.etag.clone_from(&updated.etag);
+    expected.updated_at.clone_from(&updated.updated_at);
+    if expected != updated || updated.updated_at < team.resource.updated_at {
+        return Err("membership change altered unrelated team data");
+    }
+    team.resource = updated;
+    Ok(())
+}
+
 async fn withdraw_restored_member(
     https: &Https,
     owner: &PersonalConsumer,
     invited: &PersonalConsumer,
-    organization: Uuid,
+    team: &mut Team,
     membership: Uuid,
 ) -> Result<()> {
+    let organization = team.resource.id;
+    if owner_team_resource(https, owner, organization).await? != team.resource {
+        return Err("archive did not restore the owner's exact team revision");
+    }
     let owner_actor = audit::native(&owner.account, &owner.first_token);
     let invited_actor = audit::native(&invited.account, &invited.first_token);
     let team_path = format!("/api/v1/orgs/{organization}");
@@ -134,13 +165,13 @@ async fn withdraw_restored_member(
     )
     .await?;
     audit::exchange(https, invited_actor, "GET", &team_path, &[], &[], 404).await?;
-    Ok(())
+    retain_team_revision(https, owner, team).await
 }
 
 pub(super) async fn verify(https: &Https, directory: &Path, daily: bool) -> Result<()> {
     let prefix = if daily { "daily-backup" } else { "online-backup" };
     let mut first = PersonalConsumer::new(https).await?.exchange(https).await?;
-    let first_team =
+    let mut first_team =
         verify_team(https, &first.device, &first.token, first.account.payload.account_id).await?;
     let mut second = PersonalConsumer::new(https).await?.exchange(https).await?;
     let second_team =
@@ -155,6 +186,7 @@ pub(super) async fn verify(https: &Https, directory: &Path, daily: bool) -> Resu
         first_team.resource.id,
     )
     .await?;
+    retain_team_revision(https, &first, &mut first_team).await?;
     write_revision(https, &mut first, "pre-capture.example").await?;
     let mut retained = vec![first.object.clone()];
     ready(directory, &format!("{prefix}.ready"))?;
@@ -184,8 +216,7 @@ pub(super) async fn verify(https: &Https, directory: &Path, daily: bool) -> Resu
     select_restored_revision(https, &mut first, &retained).await?;
     second.token = second.device.authenticate(https).await?;
     second.first_token = second.account.device.authenticate(https).await?;
-    withdraw_restored_member(https, &first, &second, first_team.resource.id, invited_membership)
-        .await?;
+    withdraw_restored_member(https, &first, &second, &mut first_team, invited_membership).await?;
     verify_team_isolation(https, &first, &first_team, &second, &second_team).await?;
     ready(directory, &format!("{prefix}.restored"))?;
     wait(directory, &format!("{prefix}.restart")).await?;
