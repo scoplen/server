@@ -27,6 +27,8 @@ struct IssuerFixture {
     space_id: String,
     client_id: String,
     client_secret: String,
+    replacement_client_id: String,
+    replacement_client_secret: String,
     sqlite_login: LoginFixture,
     sqlite_member_login: LoginFixture,
     postgres_login: LoginFixture,
@@ -36,6 +38,7 @@ struct IssuerFixture {
 impl Drop for IssuerFixture {
     fn drop(&mut self) {
         self.client_secret.zeroize();
+        self.replacement_client_secret.zeroize();
     }
 }
 
@@ -235,34 +238,84 @@ async fn activation(
     let browser = login(f, &owner.registration).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
     let draft = save_draft(&tls, &browser, org, &fixture.issuer).await;
-    test_draft_login(f, &tls, fixture, login_fixture, &owner, &browser, &draft).await;
+    test_draft_login(f, &tls, fixture, member_login, &owner, &browser, &draft).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
-    let candidate = ActivationCandidate {
-        draft_generation: draft.id,
-        space_id: fixture.space_id.clone(),
-        credentials: DraftLoginCredentials {
-            client_id: SecretVec::new(fixture.client_id.as_bytes().to_vec()),
-            client_secret: SecretVec::new(fixture.client_secret.as_bytes().to_vec()),
-        },
-    }
-    .to_json()
-    .unwrap();
     let target = ConnectionTarget {
         issuer: fixture.issuer.clone(),
         client_id: fixture.client_id.clone(),
         space_id: fixture.space_id.clone(),
     };
-    let path = format!("/api/v1/orgs/{org}/auth-connection/activations");
+    let (start, cookie) = start_deployed_activation(
+        &tls,
+        &browser,
+        &draft,
+        &target,
+        &fixture.client_secret,
+        ExpectedRevision::Empty,
+    )
+    .await;
     let condition = ("If-None-Match", "*");
+    verify_callback(&tls, fixture, login_fixture, &start.authorization_url, &cookie).await;
+    let original_key = Uuid::now_v7().to_string();
+    let installed = confirm(&tls, &browser, &start.attempt, condition, &original_key).await;
+    let active = connection(&installed, org, ConnectionStatus::Active);
+    assert_eq!(active.target, target);
+
+    let replacement =
+        replace_deployed_connection(&tls, fixture, login_fixture, &browser, &draft, &active).await;
+    let receipt = confirm(&tls, &browser, &start.attempt, condition, &original_key).await;
+    assert_eq!(connection(&receipt, org, ConnectionStatus::Active), active);
+    let path = format!("/api/v1/orgs/{org}/auth-connection");
+    assert_eq!(
+        connection(
+            &send(&tls, &browser, "GET", &path, &[], &[]).await,
+            org,
+            ConnectionStatus::Active
+        ),
+        replacement
+    );
+    link_member(f, &tls, fixture, member_login, &owner, org).await;
+    assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
+    suspend_after_outage(f, &tls, fixture, &owner, &browser, &replacement, native).await;
+}
+
+async fn start_deployed_activation(
+    tls: &TlsFixture,
+    browser: &Browser,
+    draft: &DraftResource,
+    target: &ConnectionTarget,
+    client_secret: &str,
+    expected_revision: ExpectedRevision,
+) -> (ActivationStarted, Zeroizing<String>) {
+    let candidate = ActivationCandidate {
+        draft_generation: draft.id,
+        space_id: target.space_id.clone(),
+        credentials: DraftLoginCredentials {
+            client_id: SecretVec::new(target.client_id.as_bytes().to_vec()),
+            client_secret: SecretVec::new(client_secret.as_bytes().to_vec()),
+        },
+    }
+    .to_json()
+    .unwrap();
+    let org = draft.organization_id;
+    let path = format!("/api/v1/orgs/{org}/auth-connection/activations");
+    let etag: String;
+    let condition = match expected_revision {
+        ExpectedRevision::Empty => ("If-None-Match", "*"),
+        ExpectedRevision::Current(revision) => {
+            etag = format!("\"{revision}\"");
+            ("If-Match", etag.as_str())
+        }
+    };
     let reply =
-        send(&tls, &browser, "POST", &path, &start_headers(condition), candidate.as_bytes()).await;
+        send(tls, browser, "POST", &path, &start_headers(condition), candidate.as_bytes()).await;
     assert_eq!(reply.status, 201);
     let start = ActivationStarted::from_http_json(
         &reply.body,
         &ActivationContext {
             organization_id: org,
             draft_generation: draft.id,
-            expected_revision: ExpectedRevision::Empty,
+            expected_revision,
             target: target.clone(),
         },
         reply.header("etag"),
@@ -270,16 +323,54 @@ async fn activation(
         reply.header("pragma"),
     )
     .unwrap();
-    let cookie =
-        reply.header("set-cookie").expect("Scoplen callback cookie").split(';').next().unwrap();
-    verify_callback(&tls, fixture, login_fixture, &start.authorization_url, cookie).await;
+    let cookie = Zeroizing::new(
+        reply
+            .header("set-cookie")
+            .expect("Scoplen callback cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned(),
+    );
+    (start, cookie)
+}
+
+async fn replace_deployed_connection(
+    tls: &TlsFixture,
+    fixture: &IssuerFixture,
+    login: &LoginFixture,
+    browser: &Browser,
+    draft: &DraftResource,
+    previous: &ConnectionResource,
+) -> ConnectionResource {
+    let org = previous.organization_id;
+    let replacement = ConnectionTarget {
+        issuer: fixture.issuer.clone(),
+        client_id: fixture.replacement_client_id.clone(),
+        space_id: fixture.space_id.clone(),
+    };
+    assert_ne!(replacement.client_id, previous.target.client_id);
+    let (start, cookie) = start_deployed_activation(
+        tls,
+        browser,
+        draft,
+        &replacement,
+        &fixture.replacement_client_secret,
+        ExpectedRevision::Current(previous.id),
+    )
+    .await;
+    verify_callback(tls, fixture, login, &start.authorization_url, &cookie).await;
+    let path = format!("/api/v1/orgs/{org}/auth-connection");
+    let current = send(tls, browser, "GET", &path, &[], &[]).await;
+    assert_eq!(&connection(&current, org, ConnectionStatus::Active), previous);
+    let etag = previous.etag();
     let installed =
-        confirm(&tls, &browser, &start.attempt, condition, &Uuid::now_v7().to_string()).await;
+        confirm(tls, browser, &start.attempt, ("If-Match", &etag), &Uuid::now_v7().to_string())
+            .await;
     let active = connection(&installed, org, ConnectionStatus::Active);
-    assert_eq!(active.target, target);
-    link_member(f, &tls, fixture, member_login, &owner, org).await;
-    assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
-    suspend_after_outage(f, &tls, fixture, &owner, &browser, &active, native).await;
+    assert_ne!(active.id, previous.id);
+    assert_eq!(active.target, replacement);
+    active
 }
 
 async fn suspend_after_outage(
@@ -334,6 +425,8 @@ async fn suspend_after_outage(
             &fixture.issuer,
             &fixture.client_id,
             &fixture.client_secret,
+            &fixture.replacement_client_id,
+            &fixture.replacement_client_secret,
             &fixture.space_id,
             &fixture.sqlite_login.email,
             &fixture.sqlite_member_login.email,

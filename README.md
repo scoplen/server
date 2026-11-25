@@ -1303,13 +1303,14 @@ Operator HTTP quota fixtures set both the exhausted count and a fresh full windo
 failure cooldowns so quota-before-parsing assertions remain valid across minute boundaries.
 
 The D-164 deployed-issuer acceptance cases use a disposable Plystra Auth deployment over
-certificate-verified HTTPS. Register a confidential human-login client for Scoplen's
-issuer-specific callback with the test router origin `https://example.com`. Prepare distinct
+certificate-verified HTTPS. Register two distinct confidential human-login clients for
+Scoplen's issuer-specific callback with the test router origin `https://example.com`. Prepare distinct
 disposable password Accounts for each store's administrator and invited member.
 Pass the path of a private JSON fixture in `SCOPLEN_ACCEPTANCE_ISSUER_FIXTURE`. It carries
 `issuer`, `ca_certificate` (PEM path), `outage_marker` (an unused path in the fixture's
 private directory), `allowed_address` (CIDR), `space_id`, `client_id`,
-`client_secret`, and `sqlite_login`, `sqlite_member_login`, `postgres_login` and
+`client_secret`, `replacement_client_id`, `replacement_client_secret`, and
+`sqlite_login`, `sqlite_member_login`, `postgres_login` and
 `postgres_member_login`, each with `email` and `password`.
 Use an owned disposable database in `SCOPLEN_TEST_DATABASE_URL`.
 
@@ -1324,7 +1325,9 @@ cargo test -p scoplen-server --lib --features postgres-integration deployed_issu
 
 The cases exercise the public Auth interaction API and Scoplen's mounted callback. The
 original browser family verifies a draft test before explicitly activating the connection.
-The cases then cover member-controlled linking and unlinking. The Owner suspends the verified
+The Owner verifies the second client while the original revision remains active, confirms
+the replacement, and retrieves the original activation receipt without changing the current
+connection. The cases then cover member-controlled linking and unlinking. The Owner suspends the verified
 connection during the issuer outage, recovers the same result in the original browser family,
 and confirms a separate family can read the current revision without replaying its receipt.
 A fresh native Account login, Device access, scoped audit, JWKS and retired endpoint boundaries
