@@ -210,7 +210,7 @@ async fn lifecycle(f: &Fixture) {
         org,
         owner.registration.payload.account_id,
         Uuid::from_bytes(origin_session.family_id),
-        &issuer,
+        &[&issuer, "review-client", "spc_Review", "unused-provider"],
     );
     assert!(tokio::time::timeout(Duration::from_millis(150), listener.accept()).await.is_err());
 
@@ -301,11 +301,18 @@ browser_tests!(
     lifecycle
 );
 
-fn assert_suspension_event(reply: &Reply, org: Uuid, account: Uuid, family: Uuid, issuer: &str) {
+pub(super) fn assert_suspension_event(
+    reply: &Reply,
+    org: Uuid,
+    account: Uuid,
+    family: Uuid,
+    hidden_fields: &[&str],
+) {
     assert_eq!(reply.status, 200);
     reply.private();
-    for hidden in [issuer, "review-client", "spc_Review", "unused-provider"] {
-        assert!(!String::from_utf8_lossy(&reply.body).contains(hidden));
+    let body = String::from_utf8_lossy(&reply.body);
+    for &hidden in hidden_fields {
+        assert!(!body.contains(hidden));
     }
     let page = AuditPage::from_json_for(&reply.body, org, &AuditListQuery::default()).unwrap();
     let events: Vec<_> = page

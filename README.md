@@ -1307,10 +1307,16 @@ certificate-verified HTTPS. Register a confidential human-login client for Scopl
 issuer-specific callback with the test router origin `https://example.com`. Prepare distinct
 disposable password Accounts for each store's administrator and invited member.
 Pass the path of a private JSON fixture in `SCOPLEN_ACCEPTANCE_ISSUER_FIXTURE`. It carries
-`issuer`, `ca_certificate` (PEM path), `allowed_address` (CIDR), `space_id`, `client_id`,
+`issuer`, `ca_certificate` (PEM path), `outage_marker` (an unused path in the fixture's
+private directory), `allowed_address` (CIDR), `space_id`, `client_id`,
 `client_secret`, and `sqlite_login`, `sqlite_member_login`, `postgres_login` and
 `postgres_member_login`, each with `email` and `password`.
 Use an owned disposable database in `SCOPLEN_TEST_DATABASE_URL`.
+
+Run the disposable issuer under a fixture supervisor. When the test creates the outage
+marker, stop that issuer and make its discovery endpoint unreachable or return 502/503.
+When the marker is removed, restart the same issuer with its original address, TLS
+configuration and database. The tests wait for both transitions.
 
 ```sh
 cargo test -p scoplen-server --lib --features postgres-integration deployed_issuer_native_boundary -- --ignored --test-threads=1
@@ -1319,9 +1325,10 @@ cargo test -p scoplen-server --lib --features postgres-integration deployed_issu
 The cases exercise the public Auth interaction API and Scoplen's mounted callback. The
 original browser family verifies a draft test before explicitly activating the connection.
 The cases then cover member-controlled linking and unlinking. The Owner suspends the verified
-connection, recovers the same result in the original browser family, and confirms a separate
-family can read the current revision without replaying its receipt. Native Account and Device
-access, JWKS and retired endpoint boundaries are checked on SQLite and PostgreSQL. Hosted login
+connection during the issuer outage, recovers the same result in the original browser family,
+and confirms a separate family can read the current revision without replaying its receipt.
+A fresh native Account login, Device access, scoped audit, JWKS and retired endpoint boundaries
+are checked during the outage on SQLite and PostgreSQL. Hosted login
 navigation and the full managed-access profile have separate acceptance.
 
 The SQLite database is `scoplen.sqlite` in `server.data_dir`; migrations run before SQLite-backed

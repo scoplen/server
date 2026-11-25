@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Explicit deployment acceptance against a separately provisioned Auth issuer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use reqwest::{Client, header};
+use scoplen_api::auth_connection::ConnectionResource;
 use scoplen_api::auth_connection_draft::test_login::{
     DraftLoginAttempt, DraftLoginCredentials, DraftLoginStarted, DraftLoginStatus,
 };
@@ -12,6 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use zeroize::{Zeroize as _, Zeroizing};
 
+use super::super::super::auth_connection::assert_suspension_event;
 use super::member_link::{confirm_link, metadata, start_link};
 use super::*;
 use crate::{EnterpriseIdentitySettings, TrustedIssuerSettings};
@@ -20,6 +22,7 @@ use crate::{EnterpriseIdentitySettings, TrustedIssuerSettings};
 struct IssuerFixture {
     issuer: String,
     ca_certificate: PathBuf,
+    outage_marker: PathBuf,
     allowed_address: String,
     space_id: String,
     client_id: String,
@@ -48,6 +51,14 @@ impl Drop for LoginFixture {
     }
 }
 
+struct IssuerOutage<'a>(&'a Path);
+
+impl Drop for IssuerOutage<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 impl IssuerFixture {
     fn load() -> Self {
         let path = std::env::var_os("SCOPLEN_ACCEPTANCE_ISSUER_FIXTURE")
@@ -56,16 +67,54 @@ impl IssuerFixture {
         serde_json::from_slice(&bytes).expect("parse the issuer fixture")
     }
 
-    // Drive Auth's public same-origin interaction API until the hosted pages are available.
-    async fn authorize(&self, login: &LoginFixture, authorization_url: &[u8]) -> Zeroizing<String> {
+    fn https_client(&self) -> Client {
         let ca = std::fs::read(&self.ca_certificate).expect("read the issuer CA");
-        let client = Client::builder()
+        Client::builder()
             .no_proxy()
             .https_only(true)
+            .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .tls_certs_merge([reqwest::Certificate::from_pem(&ca).expect("parse the issuer CA")])
             .build()
-            .expect("build the browser test client");
+            .expect("build the browser test client")
+    }
+
+    async fn wait_for_issuer(&self, available: bool) {
+        let client = self.https_client();
+        let discovery =
+            format!("{}/.well-known/openid-configuration", self.issuer.trim_end_matches('/'));
+        tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                let reached = match client.get(&discovery).send().await {
+                    Ok(reply) if available => reply.status().is_success(),
+                    Ok(reply) => matches!(reply.status().as_u16(), 502 | 503),
+                    Err(error) => !available && error.is_connect(),
+                };
+                if reached {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("disposable issuer did not reach the requested availability");
+    }
+
+    async fn interrupt_issuer(&self) -> IssuerOutage<'_> {
+        self.wait_for_issuer(true).await;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.outage_marker)
+            .expect("request interruption of the disposable issuer");
+        let outage = IssuerOutage(&self.outage_marker);
+        self.wait_for_issuer(false).await;
+        outage
+    }
+
+    // Drive Auth's public same-origin interaction API until the hosted pages are available.
+    async fn authorize(&self, login: &LoginFixture, authorization_url: &[u8]) -> Zeroizing<String> {
+        let client = self.https_client();
         let endpoint =
             url::Url::parse(std::str::from_utf8(authorization_url).expect("OIDC URL is UTF-8"))
                 .expect("parse OIDC URL");
@@ -168,6 +217,7 @@ async fn activation(
     login_fixture: &LoginFixture,
     member_login: &LoginFixture,
 ) {
+    fixture.wait_for_issuer(true).await;
     let tls = TlsFixture::start_with_enterprise_identity(
         f,
         EnterpriseIdentitySettings {
@@ -229,7 +279,20 @@ async fn activation(
     assert_eq!(active.target, target);
     link_member(f, &tls, fixture, member_login, &owner, org).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
+    suspend_after_outage(f, &tls, fixture, &owner, &browser, &active, native).await;
+}
 
+async fn suspend_after_outage(
+    f: &Fixture,
+    tls: &TlsFixture,
+    fixture: &IssuerFixture,
+    owner: &Actor,
+    browser: &Browser,
+    active: &ConnectionResource,
+    native: Uuid,
+) {
+    let org = active.organization_id;
+    let family = scope::current_session(f, browser).await.unwrap().family_id;
     let other_family = login(f, &owner.registration).await;
     let path = format!("/api/v1/orgs/{org}/auth-connection");
     let suspension = format!("{path}/suspend");
@@ -239,19 +302,20 @@ async fn activation(
         [("Origin", ORIGIN), ("If-Match", tag.as_str()), ("Idempotency-Key", key.as_str())];
     let audits = f.count("SELECT count(*) FROM audit_events").await;
     let receipts = f.count("SELECT count(*) FROM organization_auth_connection_receipts").await;
-    let reply = send(&tls, &browser, "POST", &suspension, &headers, &[]).await;
+    let outage = fixture.interrupt_issuer().await;
+    let reply = send(tls, browser, "POST", &suspension, &headers, &[]).await;
     let suspended = connection(&reply, org, ConnectionStatus::Suspended);
     assert_ne!(suspended.id, active.id);
-    assert_eq!(suspended.target, target);
-    let recovery = send(&tls, &browser, "POST", &suspension, &headers, &[]).await;
+    assert_eq!(suspended.target, active.target);
+    let recovery = send(tls, browser, "POST", &suspension, &headers, &[]).await;
     assert_eq!(connection(&recovery, org, ConnectionStatus::Suspended), suspended);
     assert_eq!(recovery.body, reply.body);
-    send(&tls, &other_family, "POST", &suspension, &headers, &[]).await.problem(
+    send(tls, &other_family, "POST", &suspension, &headers, &[]).await.problem(
         409,
         "organization.conflict",
         false,
     );
-    let current = send(&tls, &other_family, "GET", &path, &[], &[]).await;
+    let current = send(tls, &other_family, "GET", &path, &[], &[]).await;
     assert_eq!(connection(&current, org, ConnectionStatus::Suspended), suspended);
     assert_eq!(f.count("SELECT count(*) FROM audit_events").await, audits + 1);
     assert_eq!(
@@ -259,7 +323,29 @@ async fn activation(
         receipts + 1
     );
     assert_eq!(f.count("SELECT count(*) FROM organization_auth_connections WHERE status='suspended' AND credential IS NULL AND provider IS NULL AND trust_fingerprint IS NULL").await, 1);
-    assert_native_identity_boundary(&tls, &owner, &other_family, org, native).await;
+    let audit_page =
+        send(tls, browser, "GET", &format!("/api/v1/orgs/{org}/audit-events"), &[], &[]).await;
+    assert_suspension_event(
+        &audit_page,
+        org,
+        owner.registration.payload.account_id,
+        Uuid::from_bytes(family),
+        &[
+            &fixture.issuer,
+            &fixture.client_id,
+            &fixture.client_secret,
+            &fixture.space_id,
+            &fixture.sqlite_login.email,
+            &fixture.sqlite_member_login.email,
+            &fixture.postgres_login.email,
+            &fixture.postgres_member_login.email,
+        ],
+    );
+    let fresh_browser = login(f, &owner.registration).await;
+    assert_native_identity_boundary(tls, owner, &fresh_browser, org, native).await;
+    fixture.wait_for_issuer(false).await;
+    drop(outage);
+    fixture.wait_for_issuer(true).await;
 }
 
 async fn test_draft_login(
