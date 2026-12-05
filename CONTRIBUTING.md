@@ -19,6 +19,8 @@ checks that snapshot and every descendant commit. A new branch checks all commit
 the fetched default branch, including side branches merged into it. Published default-branch
 history is not rechecked. Later pushes and pull requests check their full event range. Missing
 default-branch refs fail closed; a signed tip cannot hide an unsigned intermediate commit.
+If a checkout lacks the previous push revision, the check fetches its exact SHA from origin
+before comparing the two revisions.
 Run `bash scripts/test-dco.sh` to verify these cases locally.
 
 If a published commit accidentally lacks its sign-off, its original author can add a later

@@ -10,6 +10,14 @@ if [[ "$EVENT_NAME" == pull_request ]]; then
   : "${BASE_SHA:?missing pull request base}"
   commits=$(git rev-list "$BASE_SHA..$HEAD_SHA")
 elif [[ "$EVENT_NAME" == push && "${BEFORE_SHA:-$zero}" != "$zero" ]]; then
+  # A rewritten branch can leave the previous tip outside the checkout's refs.
+  if ! git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+    if [[ ! "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+      printf 'invalid previous push revision\n' >&2
+      exit 1
+    fi
+    git fetch --no-tags --no-recurse-submodules --no-write-fetch-head -- origin "$BEFORE_SHA"
+  fi
   commits=$(git rev-list "$BEFORE_SHA..$HEAD_SHA")
 elif [[ "$EVENT_NAME" == push ]]; then
   : "${DCO_IMPORT_BASELINE:?missing imported history baseline}"

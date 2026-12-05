@@ -170,4 +170,18 @@ if bash "$script" >/dev/null 2>&1; then
   printf 'invalid push base was accepted\n' >&2
   exit 1
 fi
+
+git switch -q -c rewritten-main "$DCO_IMPORT_BASELINE"
+git -c commit.gpgsign=false commit -q -s --allow-empty -m 'signed replacement main'
+git clone -q --no-local --no-tags --single-branch --branch rewritten-main "$fixture" "$fixture/rewritten-checkout"
+(
+  cd "$fixture/rewritten-checkout"
+  if git cat-file -e "$advanced_main^{commit}" 2>/dev/null; then
+    printf 'the fresh checkout unexpectedly contains the previous push revision\n' >&2
+    exit 1
+  fi
+  BEFORE_SHA=$advanced_main HEAD_SHA=$(git rev-parse HEAD) PUSH_REF=refs/heads/main bash "$script"
+  git cat-file -e "$advanced_main^{commit}"
+)
+
 printf 'DCO event-range regression checks passed\n'
