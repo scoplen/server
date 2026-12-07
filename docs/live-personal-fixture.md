@@ -152,6 +152,81 @@ connection URL and must never be printed, committed or uploaded. After stopping 
 server and all consumers, the caller removes only their disposable database and private inputs.
 The helper never carries database administrator privileges or drops data.
 
+## Native Personal and team restart on Windows
+
+Build `spl-server` and `personal_live_bootstrap` from the same checkout using
+the commands above. From that checkout, pass their actual paths to the
+PowerShell controller.
+
+```powershell
+pwsh -File scripts/test-native-personal-restart.ps1 `
+  -ServerBinary target/debug/spl-server.exe `
+  -FixtureBinary target/debug/examples/personal_live_bootstrap.exe
+```
+
+The controller creates a private, fresh SQLite deployment under the current
+Windows account, bootstraps the Operator over verified loopback HTTPS, and runs
+`verify-account --with-team --across-restart`. Two independent native password
+Accounts and their approved Devices exchange encrypted Personal data. The
+fixture enables native team creation and checks team settings and tenant
+isolation before and after an actual server process restart. The controller
+then runs `verify-audit` against the restarted instance. It uses native
+Accounts to create and accept a named team invitation, checks access against
+the current role and policy, and checks denial after suspension and removal.
+The controller checks four verifier receipts before reporting success.
+
+Successful runs stop both processes and remove their private fixture. Failed
+runs stop the owned processes and leave the private diagnostics at the printed
+path. Prepare a new fixture for a subsequent attempt. This run covers the local
+native HTTPS protocol, SQLite persistence and process recovery. Desktop UI,
+Cloud resource provisioning and external deployment have separate acceptance.
+
+For PostgreSQL, use the same controller sequence with
+`prepare <new-fixture-directory> --postgres-config <private-json-file>`.
+Provision a fresh loopback database as described above. The local run reused
+the PostgreSQL 17.11 image pinned in `deploy/compose.postgres.yaml` and used
+local object storage. Keep PostgreSQL running while restarting only
+`spl-server`. Once the restarted listener is ready, write the exact line
+`resume` followed by a line feed to the fixture's `team-restart.resume` file.
+Run `verify-audit`
+after `verify-account --with-team --across-restart` exits successfully.
+Check the same four acceptance receipts, with thirteen true fields in total.
+This sequence passed on Windows at
+`server@ad3f31c674803a8ca162d270a24bcb733b2c896d`.
+
+## PostgreSQL interruption and recovery on Windows
+
+Use PowerShell 7 on Windows, local Docker Desktop with the Linux engine, and the
+PostgreSQL image already cached at the digest in `deploy/compose.postgres.yaml`.
+Build both binaries from this checkout using the commands above. Pass their
+actual paths to the controller.
+
+```powershell
+pwsh -File scripts/test-native-postgres-recovery.ps1 `
+  -ServerBinary target/debug/spl-server.exe `
+  -FixtureBinary target/debug/examples/personal_live_bootstrap.exe
+```
+
+The controller creates a loopback-only PostgreSQL container with an owned data
+volume and random credentials. It starts the native Windows service and
+bootstraps the Operator over HTTPS using the fixture CA. The public
+`verify-postgres-recovery` consumer registers two Accounts, admits their
+Devices, exchanges encrypted Hosts, and creates both native teams.
+
+The controller stops PostgreSQL while keeping the Scoplen process running.
+Liveness stays at 200 and readiness returns 503. Signed reads of the Personal
+vault and team return HTTP 503 with `sync.storage_unavailable` or
+`organization.storage_unavailable`, `changed: false`, and `retryable: true`.
+The controller restarts PostgreSQL on the same data volume. Once readiness
+returns 200, the original Devices refresh their sessions and verify their
+encrypted Hosts, own team settings, and cross-team isolation.
+
+The controller stops the owned processes and removes its PostgreSQL container,
+volume, and private input. On failure it leaves the native fixture and logs in
+the printed private directory. Prepare a fresh fixture for a subsequent run.
+This procedure covers a local database outage with filesystem object storage.
+Cloud management outages, Linux Compose with PostgreSQL, and S3 have separate checks.
+
 ## Browser Account preparation
 
 Before starting the prepared server, place the production console's built assets in the

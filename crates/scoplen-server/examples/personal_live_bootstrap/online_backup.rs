@@ -7,7 +7,7 @@ use super::{
     verify_team_isolation,
 };
 
-async fn wait(directory: &Path, name: &str) -> Result<()> {
+pub(super) async fn wait(directory: &Path, name: &str) -> Result<()> {
     let timeout = if name.starts_with("daily-backup.") { 300 } else { 120 };
     tokio::time::timeout(Duration::from_secs(timeout), async {
         loop {
@@ -35,7 +35,7 @@ fn signal(directory: &Path, name: &str) -> Result<bool> {
     }
 }
 
-fn ready(directory: &Path, name: &str) -> Result<()> {
+pub(super) fn ready(directory: &Path, name: &str) -> Result<()> {
     crate::write_private(&directory.join(name), "ready")
 }
 

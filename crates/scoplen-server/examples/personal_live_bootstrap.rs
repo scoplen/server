@@ -108,6 +108,8 @@ enum Command {
     },
     /// Once only: retain independent Devices across a live archive and restored restart.
     VerifyOnlineBackup { directory: PathBuf },
+    /// Once only: verify Personal and team refusals and recovery around a PostgreSQL outage.
+    VerifyPostgresRecovery { directory: PathBuf },
     /// Verify Worker-triggered capture and restoration, retaining original Device keys.
     VerifyDailyBackup { directory: PathBuf },
     /// Once only: prove public Account entry and encrypted sync after daily capture failure.
@@ -260,6 +262,23 @@ async fn run(command: Command) -> Result<()> {
                 "{\"online_public_writes_verified\":true,\"online_restored_device_team_verified\":true,\"online_restored_restart_verified\":true}",
             )?;
             println!("public online archive and restored Device check passed");
+        }
+        Command::VerifyPostgresRecovery { directory } => {
+            let directory = canonical_fixture_directory(&directory)?;
+            let config = fixture_config(&directory)?;
+            if config.storage.backend != "postgres" {
+                return Err("PostgreSQL recovery requires a prepared PostgreSQL fixture");
+            }
+            let origin = config.public_origin().map_err(|_| "prepared origin is invalid")?;
+            let https = Https::new(&directory, config.server.listen_port, origin)?;
+            write_private(&directory.join("postgres-recovery.started"), "One attempt only.")?;
+            tokio::time::timeout(
+                Duration::from_secs(300),
+                Box::pin(account::verify_postgres_recovery(&https, &directory)),
+            )
+            .await
+            .map_err(|_| "PostgreSQL recovery check exceeded its deadline")??;
+            println!("public PostgreSQL outage and recovery check passed");
         }
         Command::VerifyDailyBackup { directory } => {
             let directory = canonical_fixture_directory(&directory)?;

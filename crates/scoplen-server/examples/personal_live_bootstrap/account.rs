@@ -63,6 +63,13 @@ mod online_backup;
 #[path = "password_change.rs"]
 mod password_change;
 
+#[path = "postgres_recovery.rs"]
+mod postgres_recovery;
+
+pub(super) async fn verify_postgres_recovery(https: &Https, directory: &Path) -> Result<()> {
+    Box::pin(postgres_recovery::verify(https, directory)).await
+}
+
 pub(super) async fn verify_online_backup(https: &Https, directory: &Path) -> Result<()> {
     online_backup::verify(https, directory, false).await
 }
