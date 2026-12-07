@@ -2,21 +2,20 @@
 
 # Sources for plystra-craft
 
-These task references distribute selected canonical Plystra Craft material (version 1.0.1). Read only what the task needs. Excerpts identify their included sections and do not present the complete source. This index is navigation, not a new normative document, a compliance checklist, or a claim of automatic freshness. Selecting excerpts neither creates obligations nor changes obligations already applicable to a project.
+These task references distribute selected canonical Plystra Craft material (version 3.1.0). Read only what the task needs. Excerpts identify their included sections and do not present the complete source. This index is navigation, not a new normative document, a compliance checklist, or a claim of automatic freshness. Selecting excerpts neither creates obligations nor changes obligations already applicable to a project.
 
 | Material and selection | Read when |
 | --- | --- |
-| [ADOPTION.md](applying-craft.md) | Always first: requirement levels, applicability by surface, versions, and the adoption review record. |
-| [README.md (excerpt: Scope and project relationships)](plystra-scope.md) | Who Craft binds: owned projects, sub-brands, and sponsored projects. |
-| [CHARTER.md (excerpt: 1. Identity; 5. What Plystra avoids; 6. The standard of care; 7. Public posture; 9. Project retirement)](charter-commitments.md) | Plystra's identity, what it avoids, the standard of care, public posture, and retirement. |
-| [principles/01-brand-philosophy.md](brand.md) | Positioning, personality, the five words, relationship wording, anti-patterns, and the brand test before publishing. |
-| [principles/02-product-principles.md](product.md) | Product purpose, automation and AI status, confirmation, data ownership, naming, and maturity labels. |
-| [principles/03-language-and-writing.md](writing.md) | Any user-facing text: voice, claims, descriptions, labels, empty states, and error messages. |
+| [ADOPTION.md](applying-craft.md) | Always first: requirement levels, applicability by surface, the project principles record, and versions. |
+| [README.md (excerpt: Scope and project relationships)](plystra-scope.md) | Who Craft binds: Plystra projects, partner projects, and sponsored projects, with a link to the handbook's relationships. |
+| [principles/01-brand-philosophy.md](brand.md) | Positioning, personality, the five words, the standard of care, brand promises, what Plystra avoids and the anti-patterns such as the template look and generated decoration, and the brand test before publishing. |
+| [principles/02-product-principles.md](product.md) | Product purpose, automation and AI status, confirmation, data ownership, scope under demonstrated need, deferring what real use must decide, agents as first-class users, naming, and maturity labels. |
+| [principles/03-language-and-writing.md](writing.md) | Any text: voice and public posture, document form, outcome-first public copy, claims, descriptions, labels, empty states, and error messages. |
 | [principles/08-documentation-standards.md](documentation.md) | Repository files, README, guides, decision records, AGENTS.md or contributor guidance, examples, status labels, and documentation sync. |
 | [principles/09-security-and-privacy.md (excerpt: 9. Privacy notice; 10. AI and private data; 11. Data deletion and export)](privacy-and-data.md) | Before collecting real user data or sending private content to AI providers or other processors; export and deletion claims. |
 | [principles/10-release-and-maintenance.md](release-and-maintenance.md) | Releases, versioning, release notes, deprecation, compatibility, maintenance state, support, retirement, and the public launch checklist. |
-| [principles/11-governance-and-legal.md (excerpt: 2. Ownership and attribution; 3. Licenses; 4. Contributor expectations; 5. Trademarks and naming; 8. Terms of use)](ownership-licensing-claims.md) | Ownership records, licenses, contribution rules, naming and trademarks, and terms of use. |
-| [templates/project-principles.md](../assets/templates/project-principles.md) | Create or update the project's PROJECT_PRINCIPLES.md relationship and adoption record. |
+| [principles/11-governance-and-legal.md](ownership-licensing-claims.md) | Ownership records, licenses, contribution rules, naming and trademarks, and terms of use. |
+| [templates/project-principles.md](../assets/templates/project-principles.md) | Create or update the project's PROJECT_PRINCIPLES.md working record. |
 | [templates/project-readme.md](../assets/templates/project-readme.md) | Create or repair a project README with real facts, status, relationship, license, and security contact. |
 | [templates/decision-record.md](../assets/templates/decision-record.md) | Record a consequential product, architecture, privacy, API, design, or maintenance decision. |
 | [templates/release-notes.md](../assets/templates/release-notes.md) | Write release notes for an actual release. |

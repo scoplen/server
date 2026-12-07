@@ -2,18 +2,18 @@
   "schemaVersion": 2,
   "generator": "tooling/build-skills.ts",
   "skill": "plystra-craft-code",
-  "craftVersion": "1.0.1",
+  "craftVersion": "3.1.0",
   "canonicalBaseUrl": "https://github.com/plystra/craft/blob/main/",
   "sources": [
     {
       "path": "principles/12-code-project-working-standards.md",
-      "sha256": "480373a21172342d5b705112d7f4a3742ad7d25e9f7a0c4ad1dbfb23fc00601b",
+      "sha256": "e476c966c2b682c28d665e24bdaf97fa74932e325f8c7c79b1732998f0eaaafe",
       "selection": null,
       "output": "references/code-working-standards.md"
     },
     {
       "path": "principles/07-engineering-standards.md",
-      "sha256": "96bb9b7e31ee22fc685a07da16c47fc76891de387c9790d91ee522163a130b11",
+      "sha256": "58ae0cbf53bd447db4d39825dc1bb5882cdda37f707309a44d7177afffbaaf5b",
       "selection": null,
       "output": "references/engineering-standards.md"
     },
@@ -43,15 +43,15 @@
   "outputs": [
     {
       "path": "references/code-working-standards.md",
-      "sha256": "f29fde0c174e6e21426d35bd8aacebec847884f557fcad1db321a4dcf3587b12"
+      "sha256": "d1d20628c4464b837502fb0095a556738f2ab5fc7e86ac0a62c4a7c682e8a278"
     },
     {
       "path": "references/engineering-standards.md",
-      "sha256": "45ca2ba4e7bcb593c89a9ee8dab44137a38f05c689ad8bab6aa94c60f7af8d04"
+      "sha256": "041a9f57cfc683b9414856ce4f0c6a2dc3559803fbd3b4cd80be2763045161cf"
     },
     {
       "path": "references/index.md",
-      "sha256": "fe4d92b1b76b1fa67b4164748b2091872d5582ff98107b6d05e1be142c98ee24"
+      "sha256": "12ac0a599848cb8dea9301deba98bfa73ec7d751fc8156d82e3e09f1b8bbfb9d"
     },
     {
       "path": "references/LICENSE",
@@ -59,7 +59,7 @@
     },
     {
       "path": "references/security.md",
-      "sha256": "cb74273962fb2e25ab8c499093c9e5f801cca2b81233daa2fe9dbeb4177f836e"
+      "sha256": "883c551e980d8a1db662bd0cd9b25c445a52cde4af0051638a550dda60526281"
     }
   ]
 }

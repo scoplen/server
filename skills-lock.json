@@ -1,0 +1,29 @@
+{
+  "skills": {
+    "plystra-craft": {
+      "commit": "88148ac15da87def8829e11cd7a4c65bf08923ae",
+      "computedHash": "ec9c17c919edfe993adb0caadb3e3407d5127e73cdf2a9ac78f6aebf4d33d8d9",
+      "installMode": "copy",
+      "skillPath": "skills/plystra-craft/SKILL.md",
+      "source": "plystra/craft",
+      "sourceType": "github"
+    },
+    "plystra-craft-code": {
+      "commit": "88148ac15da87def8829e11cd7a4c65bf08923ae",
+      "computedHash": "5108051b3aec0b3aebf43ba6a13a3b7b92d74b1852a9989250875747c8cf5f30",
+      "installMode": "copy",
+      "skillPath": "skills/plystra-craft-code/SKILL.md",
+      "source": "plystra/craft",
+      "sourceType": "github"
+    },
+    "plystra-craft-design": {
+      "commit": "88148ac15da87def8829e11cd7a4c65bf08923ae",
+      "computedHash": "7601b486e00fa76f775bf9aad4266706fb4ead240c17def9b9184630eef28f53",
+      "installMode": "copy",
+      "skillPath": "skills/plystra-craft-design/SKILL.md",
+      "source": "plystra/craft",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
