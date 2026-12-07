@@ -26,6 +26,8 @@ mod tls;
 
 struct Fixture {
     backend: AuthBackend,
+    kms: Arc<scoplen_store::kms::LocalKeyFile>,
+    audit_verification_key: [u8; 32],
     directory: PathBuf,
     address: SocketAddr,
     server: JoinHandle<()>,
@@ -35,7 +37,21 @@ struct Fixture {
 
 impl Fixture {
     async fn start(backend: AuthBackend, directory: PathBuf) -> Self {
-        let kms = test_kms();
+        Self::start_with_keys(
+            backend,
+            directory,
+            test_kms(),
+            crate::runtime::test_audit_verification_key(),
+        )
+        .await
+    }
+
+    async fn start_with_keys(
+        backend: AuthBackend,
+        directory: PathBuf,
+        kms: Arc<scoplen_store::kms::LocalKeyFile>,
+        audit_verification_key: [u8; 32],
+    ) -> Self {
         let policy = AccountSettings { registration_enabled: true, ..AccountSettings::default() };
         match &backend {
             AuthBackend::Sqlite(store) => {
@@ -76,13 +92,23 @@ impl Fixture {
         let app = Self::app(
             &backend,
             &directory,
-            kms,
+            kms.clone(),
             notifications.clone(),
             scoplen_sync::http::ReadBodyLimits::default(),
             crate::EnterpriseIdentitySettings::default(),
+            audit_verification_key,
         );
         let (address, server) = serve_router(app).await;
-        Self { backend, directory, address, server, notifications, fanout }
+        Self {
+            backend,
+            kms,
+            audit_verification_key,
+            directory,
+            address,
+            server,
+            notifications,
+            fanout,
+        }
     }
 
     fn app(
@@ -92,6 +118,7 @@ impl Fixture {
         notifications: scoplen_sync::notify::NotificationHub,
         read_limits: scoplen_sync::http::ReadBodyLimits,
         enterprise_identity: crate::EnterpriseIdentitySettings,
+        audit_verification_key: [u8; 32],
     ) -> Router {
         let database = match backend {
             AuthBackend::Sqlite(store) => crate::runtime::ListenerDatabase::Sqlite(store.clone()),
@@ -116,7 +143,7 @@ impl Fixture {
             AccountSettings { registration_enabled: true, ..AccountSettings::default() },
             crate::OrganizationSettings { allow_creation: true },
             enterprise_identity,
-            crate::runtime::test_audit_verification_key(),
+            audit_verification_key,
         )
     }
 
@@ -126,10 +153,11 @@ impl Fixture {
         let app = Self::app(
             &self.backend,
             &self.directory,
-            test_kms(),
+            self.kms.clone(),
             self.notifications.clone(),
             limits,
             crate::EnterpriseIdentitySettings::default(),
+            self.audit_verification_key,
         );
         let (address, server) = serve_router(app).await;
         self.address = address;
@@ -235,6 +263,10 @@ struct Actor {
 
 async fn actor(f: &Fixture, username: &str) -> Actor {
     let registration = Registration::with_username(username);
+    register_actor(f, registration).await
+}
+
+async fn register_actor(f: &Fixture, registration: Registration) -> Actor {
     let request = registration.request(f.address, AccountRequestIntent::Submit).await;
     let response =
         http(f.address, "POST", REGISTER, &request.to_json().expect("registration JSON"), JSON)

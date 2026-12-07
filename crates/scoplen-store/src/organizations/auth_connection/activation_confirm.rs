@@ -121,6 +121,7 @@ macro_rules! confirmations {
                 sqlx::query("DELETE FROM organization_auth_connection_activations WHERE organization_id=$1")
                     .bind(organization.as_bytes().as_slice()).execute(&mut *tx).await?;
                 Self::fence_organization_auth_links(&mut tx, organization, None, context_changed).await?;
+                Self::retire_organization_governance(&mut tx, organization, session).await?;
                 Self::record_transition_receipt(&mut tx, &receipt, &body, now).await?;
                 let event = actor_audit(session, serde_json::json!({
                     "action": "organization.auth_connection_activated",

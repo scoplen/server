@@ -33,6 +33,7 @@ pub mod auth_connection;
 mod auth_draft;
 pub mod auth_draft_login;
 mod auth_envelope;
+pub mod auth_governance;
 pub mod grants;
 pub mod group_policy;
 pub mod inventory;

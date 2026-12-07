@@ -14,6 +14,7 @@ path = "src/main.rs"
 clap.workspace = true
 reqwest.workspace = true
 scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "d2efc5f94ae3b0700202400a1a1f2e5cba7b8145" }
+scoplen-control = { path = "../scoplen-control" }
 scoplen-server = { path = "../scoplen-server" }
 serde.workspace = true
 serde_json.workspace = true

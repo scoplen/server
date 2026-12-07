@@ -18,7 +18,7 @@ use scoplen_api::{
         DraftRequestError,
         callback::{
             Callback, IssuerIdentification, activation_cookie_name_from_query, callback_path,
-            member_link_cookie_name_from_query,
+            device_proof_cookie_name_from_query, member_link_cookie_name_from_query,
         },
         test_login::{DraftLoginCredentials, DraftLoginRequest, DraftLoginStarted},
     },
@@ -46,8 +46,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    OrganizationState, browser_authority, invalid, member_link, problem, reply, specific_problem,
-    store_problem, team, valid_encoding,
+    OrganizationState, browser_authority, device_proof, invalid, member_link, problem, reply,
+    specific_problem, store_problem, team, valid_encoding,
 };
 use crate::{
     device_auth::AuthBackend,
@@ -432,18 +432,21 @@ async fn callback(State(state): State<OrganizationState>, request: Request<Body>
     let Ok(link_cookie) = member_link_cookie_name_from_query(query) else {
         return callback_page(None, &id);
     };
-    let cookie = match (
-        callback_binding(&parts.headers, &activation_cookie, query.len()),
-        callback_binding(&parts.headers, &link_cookie, query.len()),
-    ) {
-        (Ok(Some(value)), Ok(None)) => Some((activation_cookie.as_str(), value)),
-        (Ok(None), Ok(Some(value))) => Some((link_cookie.as_str(), value)),
-        (Ok(None), Ok(None)) => match callback_binding(&parts.headers, COOKIE, query.len()) {
-            Ok(Some(value)) => Some((COOKIE, value)),
-            _ => None,
-        },
-        _ => None,
+    let Ok(proof_cookie) = device_proof_cookie_name_from_query(query) else {
+        return callback_page(None, &id);
     };
+    let mut selected = None;
+    for name in [activation_cookie.as_str(), link_cookie.as_str(), proof_cookie.as_str()] {
+        match callback_binding(&parts.headers, name, query.len()) {
+            Ok(Some(value)) if selected.is_none() => selected = Some((name, value)),
+            Ok(None) => (),
+            _ => return callback_page(None, &id),
+        }
+    }
+    let cookie = selected.or_else(|| match callback_binding(&parts.headers, COOKIE, query.len()) {
+        Ok(Some(value)) => Some((COOKIE, value)),
+        _ => None,
+    });
     let Some((name, binding)) = cookie else { return callback_page(None, &id) };
     let Ok(callback) =
         Callback::parse(parts.method.as_str(), parts.uri.path(), query, [binding].into_iter())
@@ -455,6 +458,10 @@ async fn callback(State(state): State<OrganizationState>, request: Request<Body>
     }
     if name == link_cookie {
         let claimed = member_link::finish_callback(&state, callback).await;
+        return callback_page(claimed.then_some(name), &id);
+    }
+    if name == proof_cookie {
+        let claimed = device_proof::finish_callback(&state, callback).await;
         return callback_page(claimed.then_some(name), &id);
     }
     activation_callback(&state, callback, name, &id).await
@@ -535,6 +542,9 @@ fn callback_page(cookie_name: Option<&str>, id: &Uuid) -> Response {
         Some(COOKIE) => (StatusCode::OK, "Draft login test"),
         Some(name) if name.starts_with("__Host-spl-auth-link-") => {
             (StatusCode::OK, "Team identity link")
+        }
+        Some(name) if name.starts_with("__Host-spl-auth-proof-") => {
+            (StatusCode::OK, "Device sign-in")
         }
         Some(_) => (StatusCode::OK, "Connection activation"),
         None => (StatusCode::BAD_REQUEST, "Draft login test"),

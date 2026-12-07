@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Native current-Device public CA provisioning, trust reads and scoped certificate issuance.
 
-use super::{OrganizationState, invalid, problem, reply, store_problem, team};
+use super::{
+    OrganizationState,
+    auth_governance::{decision_client, provider_error},
+    invalid, problem, reply, store_problem, team,
+};
 use crate::device_auth::{AuthBackend, matching_origin};
 use axum::{
     Router,
@@ -18,7 +22,7 @@ use scoplen_api::{
     organization::{OrganizationListQuery, parse_organization_idempotency_key},
     user_ca::{MAX_USER_CA_CREATE_BYTES, UserCaCreateRequest},
 };
-use scoplen_store::organizations::OrganizationStoreError;
+use scoplen_store::organizations::{OrganizationStoreError, user_ca::CertificateGovernance};
 use uuid::Uuid;
 
 pub(super) fn routes() -> Router<OrganizationState> {
@@ -185,7 +189,12 @@ async fn handle(
         key,
         &request,
         peer.ip(),
-        state.kms.as_ref()
+        state.kms.as_ref(),
+        state.enterprise_identity.as_ref(),
+        |review| {
+            let state = &state;
+            async move { check_governance(state, &review).await }
+        }
     )) {
         Ok(value) => {
             let (Ok(body), Ok(etag)) = (value.to_json(), value.etag.parse()) else {
@@ -197,4 +206,29 @@ async fn handle(
         }
         Err(error) => store_problem(error, &id),
     }
+}
+
+async fn check_governance(
+    state: &OrganizationState,
+    review: &CertificateGovernance,
+) -> Result<Vec<String>, OrganizationStoreError> {
+    let client = decision_client(
+        &state.enterprise_identity,
+        &review.target,
+        review.fingerprint,
+        &review.credential,
+    )?;
+    let verified = client
+        .verify(&review.target.client_id, &review.target.space_id)
+        .await
+        .map_err(provider_error)?;
+    if verified.binding().application_id != review.binding.application_id
+        || verified.binding().installation_id != review.binding.installation_id
+    {
+        return Err(OrganizationStoreError::PermissionDenied);
+    }
+    let subject = std::str::from_utf8(review.subject.as_bytes())
+        .map_err(|_| OrganizationStoreError::StorageUnavailable)?;
+    let decisions = verified.check_hosts(subject, &review.hosts).await.map_err(provider_error)?;
+    Ok(decisions.into_iter().map(|decision| decision.decision_id).collect())
 }

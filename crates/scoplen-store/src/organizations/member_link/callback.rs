@@ -79,12 +79,13 @@ impl ClaimedLink {
 macro_rules! link_callbacks {
     ($store:ty,$db:ty,$begin:literal,$lock:ident,$family_lock:literal,$audit:ident) => {
         impl $store {
-            async fn link_callback_writer(
+            pub(super) async fn link_callback_writer(
                 tx: &mut Transaction<'_, $db>,
                 org: Uuid,
                 account: Uuid,
                 family: Uuid,
                 origin: &str,
+                scope: Scope,
             ) -> Result<(Writer, i64), Error> {
                 $lock(tx, account.as_bytes(), false).await?;
                 let row=sqlx::query(concat!("SELECT f.created_at_ms,f.expires_at_ms,f.scope FROM account_browser_families f
@@ -93,7 +94,7 @@ macro_rules! link_callbacks {
                             AND b.credential_generation=f.credential_generation AND b.password_profile=1 AND a.password_owned",$family_lock))
                             .bind(family.as_bytes().as_slice()).bind(account.as_bytes().as_slice()).bind(origin)
                             .fetch_optional(&mut **tx).await?.ok_or(Error::NotFound)?;
-                if !Scope::AuthLinksSelf.is_present_in(row.try_get("scope")?) {
+                if !scope.is_present_in(row.try_get("scope")?) {
                     return Err(Error::NotFound);
                 }
                 let now = now_ms()?;
@@ -123,6 +124,7 @@ macro_rules! link_callbacks {
                     row_uuid(&row, "account_id")?,
                     row_uuid(&row, "family_id")?,
                     origin,
+                    Scope::AuthLinksSelf,
                 )
                 .await?;
                 Ok((writer,id,deadline))
@@ -254,6 +256,7 @@ macro_rules! link_callbacks {
                     claim.writer.account,
                     claim.writer.family,
                     origin,
+                    Scope::AuthLinksSelf,
                 )
                 .await?;
                 if writer.generation != claim.writer.generation || writer.member != claim.writer.member {

@@ -21,8 +21,8 @@ use axum::{
 };
 use scoplen_api::auth_connection_draft::callback::IssuerIdentification;
 use scoplen_server::{
-    EnterpriseIdentitySettings, TrustedIssuerSettings,
-    oidc::{DiscoveryError, TrustedIssuer},
+    EnterpriseIdentitySettings, TrustedIssuerSettings, TrustedServerPlaneSettings,
+    oidc::{DiscoveryError, TrustedIssuer, TrustedServerPlane},
 };
 use serde_json::json;
 
@@ -45,7 +45,23 @@ impl Fixture {
         let received = Arc::clone(&requests);
         let (port, server) = https::start(&directory, false, move |_| {
             let unexpected = Arc::clone(&received);
+            let key_calls = Arc::clone(&received);
+            let install_calls = Arc::clone(&received);
             Router::new()
+                .route(
+                    "/server/v1/key",
+                    get(move |headers: HeaderMap| {
+                        key_calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(governance_fixture(&headers, false))
+                    }),
+                )
+                .route(
+                    "/server/v1/installations",
+                    get(move |headers: HeaderMap| {
+                        install_calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(governance_fixture(&headers, true))
+                    }),
+                )
                 .route(
                     "/{case}/.well-known/openid-configuration",
                     get(move |Path(case): Path<String>, headers: HeaderMap| {
@@ -73,6 +89,7 @@ impl Fixture {
                 addresses: networks.iter().map(|value| (*value).to_owned()).collect(),
                 ca_certificate: Some(self.directory.join("ca.pem")),
             }],
+            ..Default::default()
         }
     }
 
@@ -87,6 +104,85 @@ impl Drop for Fixture {
         let _ = fs::remove_file(self.directory.join("ca.pem"));
         let _ = fs::remove_dir(&self.directory);
     }
+}
+
+fn governance_fixture(headers: &HeaderMap, installation: bool) -> Response {
+    if headers.contains_key(header::COOKIE) || headers.contains_key(header::ORIGIN) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) {
+        Some("Bearer ply_sk_fixture.redirect") => {
+            return (StatusCode::FOUND, [(header::LOCATION, "/unexpected")]).into_response();
+        }
+        Some("Bearer ply_sk_fixture.synthetic") => {}
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    }
+    let data = if installation {
+        json!([{
+            "id": "ins_fixture", "application_id": "app_fixture", "space_id": "spc_fixture",
+            "scope": "space", "status": "active", "approved_permissions": ["auth.authz:check"],
+        }])
+    } else {
+        json!({
+            "application_id": "app_fixture", "client_id": "oidc-fixture",
+            "grants": ["auth.authz:check"], "allow_subject_assertion": true,
+            "restrict_to": [{"space_id": "spc_fixture", "include_descendants": false}],
+        })
+    };
+    Json(json!({"data": data})).into_response()
+}
+
+#[tokio::test]
+async fn governance_server_plane_requires_separate_exact_trust_and_never_follows_redirects() {
+    let fixture = Fixture::start().await;
+    let issuer = "https://signin.example.test/tenant/";
+    let mut settings = fixture.policy(issuer, &["127.0.0.1/32"]);
+    assert!(matches!(
+        TrustedServerPlane::from_settings(&settings, issuer),
+        Err(DiscoveryError::Untrusted)
+    ));
+    settings.trusted_server_planes.push(TrustedServerPlaneSettings {
+        issuer: issuer.to_owned(),
+        origin: format!("https://127.0.0.1:{}", fixture.port),
+        addresses: vec!["127.0.0.0/8".into()],
+        ca_certificate: Some(fixture.directory.join("ca.pem")),
+    });
+    assert!(matches!(
+        TrustedServerPlane::from_settings(&settings, issuer.trim_end_matches('/')),
+        Err(DiscoveryError::Untrusted)
+    ));
+    assert!(matches!(
+        TrustedServerPlane::from_settings(&settings, issuer),
+        Err(DiscoveryError::Unavailable)
+    ));
+    settings.trusted_server_planes[0].addresses = vec!["127.0.0.1/32".into()];
+    let provider = TrustedServerPlane::from_settings(&settings, issuer)
+        .expect("load exact network and TLS admission");
+    let mut changed = settings.clone();
+    changed.trusted_server_planes[0].ca_certificate = None;
+    let wrong_trust =
+        TrustedServerPlane::from_settings(&changed, issuer).expect("load system trust");
+    assert_ne!(provider.fingerprint(), wrong_trust.fingerprint());
+    let key = "ply_sk_fixture.synthetic";
+    assert!(
+        wrong_trust
+            .governance_client(key)
+            .unwrap()
+            .verify("oidc-fixture", "spc_fixture")
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.request_count(), 0);
+    let client = provider.governance_client(key).expect("bind key to trusted origin");
+    let verified = client
+        .verify("oidc-fixture", "spc_fixture")
+        .await
+        .expect("verify key and installation over HTTPS");
+    assert_eq!(verified.binding().installation_id, "ins_fixture");
+    assert_eq!(fixture.request_count(), 2);
+    let redirect = provider.governance_client("ply_sk_fixture.redirect").unwrap();
+    assert!(redirect.verify("oidc-fixture", "spc_fixture").await.is_err());
+    assert_eq!(fixture.request_count(), 3);
 }
 
 async fn metadata(scenario: String, headers: HeaderMap) -> Response {

@@ -60,7 +60,7 @@ if (invoked) {
 }
 
 const oldMigration = 20261024030000;
-const newMigration = 20261124020000;
+const newMigration = 20261125000000;
 const vaultId = Buffer.alloc(16, 0x11);
 const objectId = Buffer.alloc(16, 0x22);
 const organizationId = Buffer.alloc(16, 0x33);
@@ -240,7 +240,7 @@ export function inspectDatabase(path, current) {
     );
     const accessTables = database
       .prepare(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('organization_access_requests', 'organization_auth_activation_preflights', 'organization_auth_connection_activations', 'organization_auth_connection_receipts', 'organization_auth_connections', 'organization_auth_draft_receipts', 'organization_auth_draft_tests', 'organization_auth_drafts', 'organization_auth_link_attempts', 'organization_auth_link_comparison_keys', 'organization_auth_links', 'organization_grants', 'organization_shared_object_author_evidence', 'organization_shared_vault_admissions', 'organization_shared_vault_key_evidence', 'organization_shared_vault_recipients', 'organization_shared_vaults') ORDER BY name",
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('organization_access_requests', 'organization_auth_activation_preflights', 'organization_auth_connection_activations', 'organization_auth_connection_receipts', 'organization_auth_connections', 'organization_auth_device_attempts', 'organization_auth_device_proofs', 'organization_auth_draft_receipts', 'organization_auth_draft_tests', 'organization_auth_drafts', 'organization_auth_governance', 'organization_auth_link_attempts', 'organization_auth_link_comparison_keys', 'organization_auth_links', 'organization_grants', 'organization_shared_object_author_evidence', 'organization_shared_vault_admissions', 'organization_shared_vault_key_evidence', 'organization_shared_vault_recipients', 'organization_shared_vaults') ORDER BY name",
       )
       .all()
       .map((row) => row.name);
@@ -253,9 +253,12 @@ export function inspectDatabase(path, current) {
             "organization_auth_connection_activations",
             "organization_auth_connection_receipts",
             "organization_auth_connections",
+            "organization_auth_device_attempts",
+            "organization_auth_device_proofs",
             "organization_auth_draft_receipts",
             "organization_auth_draft_tests",
             "organization_auth_drafts",
+            "organization_auth_governance",
             "organization_auth_link_attempts",
             "organization_auth_link_comparison_keys",
             "organization_auth_links",

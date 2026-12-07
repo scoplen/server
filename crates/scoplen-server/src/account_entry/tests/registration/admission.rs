@@ -258,7 +258,19 @@ async fn protected(
     .await
 }
 
-async fn authenticate_and_sync(address: SocketAddr, candidate: &Candidate) {
+pub(super) async fn admit_test_device(
+    address: SocketAddr,
+    account: &Registration,
+) -> (Uuid, P256SigningKey, String) {
+    let candidate = Candidate::new(account, &login(address, account).await, 9);
+    let request = candidate.request(address, account, AccountRequestIntent::Submit).await;
+    let admitted = http(address, "POST", ADMIT, &request.to_json().expect("admission"), JSON).await;
+    admission_committed(&admitted, &request, 201);
+    let token = authenticate(address, &candidate).await;
+    (candidate.payload.device_id, candidate.signer, token)
+}
+
+async fn authenticate(address: SocketAddr, candidate: &Candidate) -> String {
     let device_id = candidate.payload.device_id;
     let request =
         AuthChallengeRequest::new(device_id).expect("Device challenge").to_json().expect("JSON");
@@ -281,9 +293,14 @@ async fn authenticate_and_sync(address: SocketAddr, candidate: &Candidate) {
     let reply = http(address, "POST", "/api/v1/auth/device", request.as_bytes(), JSON).await;
     assert_eq!(reply.status, 200);
     reply.private();
-    let token = AuthTokenResponse::from_json(std::str::from_utf8(&reply.body).expect("JSON text"))
+    AuthTokenResponse::from_json(std::str::from_utf8(&reply.body).expect("JSON text"))
         .expect("ordinary native token")
-        .access_token;
+        .access_token
+}
+
+async fn authenticate_and_sync(address: SocketAddr, candidate: &Candidate) {
+    let device_id = candidate.payload.device_id;
+    let token = authenticate(address, candidate).await;
     let request =
         SyncSessionRequest { client_version: "0.1.0".into(), model_version: 1, device_id }
             .to_cbor()

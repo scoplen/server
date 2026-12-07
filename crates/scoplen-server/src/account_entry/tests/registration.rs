@@ -32,11 +32,15 @@ impl Registration {
     }
 
     fn with_username(username: &str) -> Self {
+        Self::with_keys(username, &crate::test_legacy_identity::AccountFixtureKeys::legacy())
+    }
+
+    fn with_keys(username: &str, keys: &crate::test_legacy_identity::AccountFixtureKeys) -> Self {
         let root = scoplen_crypto::generate_ed25519_signing_key().expect("independent Account key");
         let device = scoplen_crypto::generate_p256_signing_key().expect("independent Device key");
         let kem = scoplen_crypto::DeviceKemKeyPair::generate().expect("independent Device KEM");
         let identity =
-            crate::test_legacy_identity::LegacyIdentity::with_device_kem(&root, &device, &kem);
+            crate::test_legacy_identity::LegacyIdentity::with_keys(&root, &device, &kem, keys);
         let secrets = PasswordSecrets::create(
             ORIGIN,
             username,
@@ -63,7 +67,7 @@ impl Registration {
             account_kem_public_key: identity.account_kem_public_key,
             password_salt: *secrets.context().salt(),
             verifier: *secrets.verifier().as_bytes(),
-            password_ark: PasswordArkWrap::seal(&secrets, &context, &SecretBytes::new([11; 32]))
+            password_ark: PasswordArkWrap::seal(&secrets, &context, &keys.ark)
                 .expect("bound password ARK")
                 .encode(),
             device_certificate: identity.device_certificate.encode().expect("certificate"),

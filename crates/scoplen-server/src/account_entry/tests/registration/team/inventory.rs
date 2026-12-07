@@ -21,7 +21,7 @@ use scoplen_model::{Object, ObjectType};
 use serde_json::json;
 
 mod csv_import;
-mod user_ca;
+pub(super) mod user_ca;
 
 pub(super) async fn cbor_call(
     f: &Fixture,
@@ -96,7 +96,7 @@ pub(super) fn sync_problem(reply: &Reply, status: u16, code: &str) {
     assert_eq!(value.code.as_str(), code);
     assert!(!value.changed);
 }
-async fn create_asset(
+pub(super) async fn create_asset(
     f: &Fixture,
     a: &Actor,
     org: Uuid,

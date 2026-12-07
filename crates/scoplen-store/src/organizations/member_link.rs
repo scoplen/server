@@ -5,6 +5,7 @@ mod attempt;
 mod callback;
 mod comparison;
 mod confirm;
+pub mod device_proof;
 
 pub use attempt::LinkStart;
 pub use callback::{ClaimedLink, LinkClaim, LinkOutcome};
