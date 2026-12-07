@@ -726,8 +726,9 @@ tool pins, source provenance and asset hashes. The ignored result is cached in
 Cargo. `SCOPLEN_BROWSER_CARGO_CONFIG` may name an existing Cargo configuration to copy into the
 temporary source archive; CI and container builds use the published configuration directly.
 
-The console build emits hashed scripts, styles, WebAssembly, local fonts, their redistribution
-licenses, and a bounded SHA-256 manifest in `web/console/dist`. The API role serves `/`, `/setup`,
+The console build emits hashed scripts, styles, WebAssembly, local font files, their redistribution
+licenses, and a bounded SHA-256 manifest in `web/console/dist`. The asset check rejects embedded
+CSS data URLs so that the build can load under the API role's CSP. The API role serves `/`, `/setup`,
 `/operator` and `/join-team` plus only manifest-listed assets,
 with a strict CSP, Trusted Types, no inline scripts, no-store and no-referrer policies. It loads
 verified bytes once at startup; rebuild and restart after changing the assets.

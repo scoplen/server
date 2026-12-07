@@ -14,5 +14,6 @@ export default defineConfig({
       { find: /^@scoplen\/browser$/, replacement: local("scoplen_browser.js") },
     ],
   },
+  build: { assetsInlineLimit: 0 },
   worker: { format: "es" },
 });

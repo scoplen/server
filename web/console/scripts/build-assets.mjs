@@ -17,6 +17,8 @@ for (const name of entries) {
   )
     throw new Error("unsupported console asset");
   const data = await readFile(new URL(name, root));
+  if (name.endsWith(".css") && /url\(\s*["']?data:/i.test(data.toString("utf8")))
+    throw new Error("console CSS assets must use same-origin files");
   total += data.length;
   const wasm = name.endsWith(".wasm");
   if (wasm && ++modules > 1)
