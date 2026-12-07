@@ -232,6 +232,33 @@ the printed private directory. Prepare a fresh fixture for a subsequent run.
 This procedure covers a local database outage with filesystem object storage.
 Cloud management outages, Linux Compose with PostgreSQL, and S3 have separate checks.
 
+## Automatic Personal Host sync and Server restart on PostgreSQL
+
+Use the same Windows controller and cached PostgreSQL image with a separately built Client
+Core test executable. The [Client development guide](https://github.com/scoplen/client/blob/main/docs/development.md#automatic-personal-host-creation)
+identifies the exact live test. Build that test executable with `--no-run` and pass its actual
+path to the controller.
+
+```powershell
+pwsh -File scripts/test-native-postgres-recovery.ps1 `
+  -ServerBinary target/debug/spl-server.exe `
+  -FixtureBinary target/debug/examples/personal_live_bootstrap.exe `
+  -ClientCoreBinary '<absolute Client Core test executable>'
+```
+
+The Client registers and admits two independent Devices through the public HTTPS endpoint.
+Team creation stays disabled. The first Device uses the ordinary Personal Add host intent and
+the second Device observes the Host and default Login through its inventory subscription.
+The controller stops only its Scoplen process. The first Device saves another Host offline
+and retains its queued writes. After starting the same Scoplen deployment, the second Device
+receives that Host on reconnect. The controller verifies that the original PostgreSQL container
+stayed running and that the endpoint negotiated TLS 1.3 and `h2` with the fixture CA before
+and after restarting Scoplen. Trust applies to the test processes alone.
+
+The controller releases the PostgreSQL container and volume after each run. Successful runs
+remove private temporary files and failed runs retain private diagnostics. Native desktop
+windows, external certificates and external network reachability have separate acceptance.
+
 ## Browser Account preparation
 
 Before starting the prepared server, place the production console's built assets in the

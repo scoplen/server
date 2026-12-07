@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ServerBinary,
-    [Parameter(Mandatory)][string]$FixtureBinary
+    [Parameter(Mandatory)][string]$FixtureBinary,
+    [string]$ClientCoreBinary
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -10,6 +11,10 @@ if (-not $IsWindows) { throw 'This controller requires PowerShell on Windows.' }
 $worktree = Split-Path -Parent $PSScriptRoot
 $serverBinary = (Resolve-Path -LiteralPath $ServerBinary).Path
 $driver = (Resolve-Path -LiteralPath $FixtureBinary).Path
+if ($ClientCoreBinary -and -not (Test-Path -LiteralPath $ClientCoreBinary -PathType Leaf)) {
+    throw 'ClientCoreBinary must be a file.'
+}
+$client = if ($ClientCoreBinary) { (Resolve-Path -LiteralPath $ClientCoreBinary).Path }
 $localAppData = (Resolve-Path -LiteralPath $env:LOCALAPPDATA).Path
 $parent = Join-Path $localAppData ('Scoplen-postgres-recovery-' + [guid]::NewGuid().ToString('N'))
 $containerId = $null
@@ -67,6 +72,84 @@ function Wait-Http([string]$path, [string]$status) {
         Start-Sleep -Milliseconds 200
     }
     throw "Unexpected status for $path. Expected $status."
+}
+function Start-OwnedServer([string]$logName) {
+    Start-Process -FilePath $serverBinary -ArgumentList @('--config', ('"{0}"' -f $config)) `
+        -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $parent "$logName.log") `
+        -RedirectStandardError (Join-Path $parent "$logName-error.log")
+}
+function Confirm-PersonalTls {
+    $chain = [Security.Cryptography.X509Certificates.X509ChainPolicy]::new()
+    $chain.TrustMode = 'CustomRootTrust'
+    $chain.CustomTrustStore.ImportFromPemFile($ca)
+    # The disposable CA has no revocation service.
+    $chain.RevocationMode = 'NoCheck'
+    $options = [Net.Security.SslClientAuthenticationOptions]::new()
+    $options.TargetHost = 'localhost'
+    $options.CertificateChainPolicy = $chain
+    $options.EnabledSslProtocols = 'Tls13'
+    $options.ApplicationProtocols = [Collections.Generic.List[Net.Security.SslApplicationProtocol]]::new()
+    $options.ApplicationProtocols.Add([Net.Security.SslApplicationProtocol]::Http2)
+    $timeout = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(5))
+    $socket = [Net.Sockets.TcpClient]::new()
+    try {
+        $socket.Connect([Net.IPAddress]::Loopback, $apiPort)
+        $stream = [Net.Security.SslStream]::new($socket.GetStream())
+        try {
+            [void]$stream.AuthenticateAsClientAsync($options, $timeout.Token).GetAwaiter().GetResult()
+            if ($stream.SslProtocol -ne 'Tls13' -or
+                $stream.NegotiatedApplicationProtocol -ne [Net.Security.SslApplicationProtocol]::Http2) {
+                throw 'The loopback endpoint did not negotiate TLS 1.3 and h2.'
+            }
+        } finally { $stream.Dispose() }
+    } finally {
+        $socket.Dispose()
+        $timeout.Dispose()
+    }
+}
+function Wait-ClientGate([string]$name, [int]$seconds) {
+    $path = Join-Path $clientGate $name
+    $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+    while (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        if ($consumer.HasExited -or [DateTime]::UtcNow -ge $deadline) {
+            throw "The Personal Host check did not reach $name. See private diagnostics."
+        }
+        Start-Sleep -Milliseconds 100
+    }
+}
+function Start-ClientConsumer {
+    $descriptor = Get-Content -Raw -LiteralPath (Join-Path $fixture 'descriptor.json') | ConvertFrom-Json -AsHashtable
+    $origin = "https://localhost:$apiPort"
+    if ($descriptor.Count -ne 4 -or $descriptor.disposable -isnot [bool] -or -not $descriptor.disposable -or
+        $descriptor.operator_lifecycle_verified -isnot [bool] -or -not $descriptor.operator_lifecycle_verified -or
+        $descriptor.origin -cne $origin -or $descriptor.ca_certificate -cne $ca) {
+        throw 'Unexpected disposable HTTPS descriptor.'
+    }
+    $clientDescriptor = Join-Path $parent 'client-descriptor.json'
+    [IO.File]::WriteAllText($clientDescriptor, (@{
+        disposable = $true
+        origin = $origin
+        ca_certificate = $ca
+    } | ConvertTo-Json -Compress))
+    $overrides = @{
+        SCOPLEN_LIVE_ACCOUNT_DEPLOYMENT = $clientDescriptor
+        SCOPLEN_LIVE_HOST_RESTART_DIR = $clientGate
+        TEMP = $parent
+        TMP = $parent
+        TMPDIR = $parent
+    }
+    $saved = @{}
+    try {
+        foreach ($key in $overrides.Keys) {
+            $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+            [Environment]::SetEnvironmentVariable($key, $overrides[$key], 'Process')
+        }
+        Start-Process -FilePath $client -ArgumentList @($clientTest, '--exact', '--test-threads=1') `
+            -WindowStyle Hidden -PassThru -RedirectStandardOutput $clientLog `
+            -RedirectStandardError (Join-Path $parent 'client-error.log')
+    } finally {
+        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
+    }
 }
 function Wait-RecoveryGate([string]$name) {
     $gate = Join-Path $fixture "postgres-recovery.$name"
@@ -126,21 +209,44 @@ try {
     $apiPort = Get-LoopbackPort
     & $driver prepare $fixture --postgres-config $pgConfig --port $apiPort *> (Join-Path $parent 'prepare.log')
     Check-Exit 'Public fixture prepare'
-    [IO.File]::AppendAllText($config,"`n[organizations]`nallow_creation = true`n")
+    if (-not $client) { [IO.File]::AppendAllText($config,"`n[organizations]`nallow_creation = true`n") }
     $serverLog = Join-Path $parent 'server.log'
-    $startParams = @{
-        FilePath = $serverBinary
-        ArgumentList = @('--config',('"{0}"' -f $config))
-        WindowStyle = 'Hidden'
-        PassThru = $true
-        RedirectStandardOutput = $serverLog
-        RedirectStandardError = Join-Path $parent 'server-error.log'
-    }
-    $server = Start-Process @startParams
+    $server = Start-OwnedServer 'server'
     $serverPid = $server.Id
     if ((Wait-Http '/readyz' '200') -cne 'ready200') { throw 'Unexpected ready body.' }
     & $driver bootstrap $fixture --server-log $serverLog *> (Join-Path $parent 'bootstrap.log')
     Check-Exit 'Public bootstrap'
+    if ($client) {
+        $clientTest = 'personal_server::live_server::password_entry::personal_add_host::live_personal_add_host_background_and_reconnect'
+        $clientLog = Join-Path $parent 'client.log'
+        $clientGate = Join-Path $parent 'client-restart'
+        $databaseStart = docker.exe @ctx inspect --format '{{.State.StartedAt}}' $containerId
+        Check-Exit 'Read PostgreSQL instance start time'
+        Confirm-PersonalTls
+        $consumer = Start-ClientConsumer
+        Wait-ClientGate 'stop.ready' 120
+        Stop-OwnedProcess $server
+        [IO.File]::WriteAllText((Join-Path $clientGate 'stopped.ready'), '')
+        Wait-ClientGate 'restart.ready' 35
+        $server = Start-OwnedServer 'server-restarted'
+        if ((Wait-Http '/readyz' '200') -cne 'ready200') { throw 'Restarted Server did not become ready.' }
+        Confirm-PersonalTls
+        if (-not $consumer.WaitForExit(90000) -or $consumer.ExitCode -ne 0) {
+            throw 'Personal Host reconnect check failed. See private diagnostics.'
+        }
+        $success = '^test ' + [regex]::Escape($clientTest) + ' \.\.\. ok$'
+        if (-not (Select-String -LiteralPath $clientLog -Pattern $success -Quiet)) {
+            throw 'The requested exact Personal Host test did not report success.'
+        }
+        $databaseState = docker.exe @ctx inspect --format '{{.State.Running}} {{.State.StartedAt}}' $containerId
+        if ($LASTEXITCODE -ne 0 -or $databaseState -cne "true $databaseStart" -or $server.Id -eq $serverPid) {
+            throw 'Expected a new Scoplen process and the original running PostgreSQL instance.'
+        }
+        Write-Output "Scoplen restarted ($serverPid -> $($server.Id)). PostgreSQL stayed running."
+        Write-Output 'Verified TLS 1.3 and h2 before and after restart. The independent Devices synchronized a new Personal Host and caught up after their offline save.'
+        $passed = $true
+        return
+    }
     $verifyParams = @{
         FilePath = $driver
         ArgumentList = @('verify-postgres-recovery',('"{0}"' -f $fixture))
