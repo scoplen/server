@@ -1,9 +1,12 @@
-// Source: https://raw.githubusercontent.com/scoplen/proto/275c80707b3ccd27d2998417a59e03d2cd055e26/crates/scoplen-api/openapi/types.ts
+// Source: https://raw.githubusercontent.com/scoplen/proto/d2efc5f94ae3b0700202400a1a1f2e5cba7b8145/crates/scoplen-api/openapi/types.ts
 // SPDX-License-Identifier: Apache-2.0
 // Generated from v1.yaml by the Scoplen OpenAPI generator.
 
 export interface components {
   schemas: {
+    HostedTeamBindingStart: HostedTeamBindingStart;
+    HostedTeamBindingAttempt: HostedTeamBindingAttempt;
+    HostedTeamBindingReceipt: HostedTeamBindingReceipt;
     UserCaCreateRequest: UserCaCreateRequest;
     UserCaResource: UserCaResource;
     UserCaPage: UserCaPage;
@@ -377,6 +380,24 @@ export type OrganizationAuthGovernanceSetting = { organization_id: string; revis
   { status: "enabled" | "needs_review"; connection_revision: string; application_id: string; installation_id: string } |
   { status: "disabled"; connection_revision: null; application_id: null; installation_id: null }
 );
+export const hostedTeamBindingConsolePath = "/bind-team" as const;
+export interface HostedTeamBindingStart {
+  id: string;
+  cloud_account_id: string;
+}
+export interface HostedTeamBindingContext extends HostedTeamBindingStart {
+  cloud_origin: string;
+  deployment_origin: string;
+  allocation_id: string;
+}
+export interface HostedTeamBindingAttempt extends HostedTeamBindingContext {
+  status: "pending" | "approved" | "redeemed";
+  expires_at: string;
+}
+export interface HostedTeamBindingReceipt extends HostedTeamBindingContext {
+  organization_id: string;
+  redeemed_at: string;
+}
 // END GENERATED OrganizationMemberLink
 // BEGIN GENERATED AccessRequests
 export interface AccessRequestFields { host: string; remote_user: string; duration_seconds: number; reason: string; }
@@ -1767,6 +1788,22 @@ export const accountBrowserOperations = [
       "auth-governance:manage"
     ],
     "writerReceipt": false
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/orgs/{org}/hosting/team-bindings/{attempt}",
+    "scopes": [
+      "hosting:bind"
+    ],
+    "writerReceipt": false
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/orgs/{org}/hosting/team-bindings/{attempt}/approve",
+    "scopes": [
+      "hosting:bind"
+    ],
+    "writerReceipt": true
   }
 ] as const;
 // END GENERATED AccountBrowser
