@@ -762,7 +762,7 @@ and serves the result at the deployment HTTPS origin. The Dockerfile builds
 `server/web/console` and installs the output in `/app/console`. Offline Personal
 delivery carries that image. CI currently runs the pnpm frontend in this repository.
 Default package adoption of the independent frontend is tracked under V11.
-[Independent build commands](https://github.com/scoplen/console/blob/master/README.md)
+[Independent build commands](https://github.com/scoplen/console/blob/main/README.md)
 
 The Account team console includes an Audit view for sessions with `audit:read` and current
 `view_audit`. It offers recorded-field search, sequence paging, event details and explicit
