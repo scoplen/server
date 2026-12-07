@@ -8,6 +8,7 @@ use scoplen_api::auth_connection::ConnectionResource;
 use scoplen_api::auth_connection_draft::test_login::{
     DraftLoginAttempt, DraftLoginCredentials, DraftLoginStarted, DraftLoginStatus,
 };
+use scoplen_api::auth_device_proof::{DeviceProofAttempt, DeviceProofStarted};
 use scoplen_api::member_link::{LinkMembership, MemberLink, SelfLinkStatus};
 use serde::Deserialize;
 use serde_json::json;
@@ -17,6 +18,30 @@ use super::super::super::auth_connection::assert_suspension_event;
 use super::member_link::{confirm_link, metadata, start_link};
 use super::*;
 use crate::{EnterpriseIdentitySettings, TrustedIssuerSettings};
+
+mod agent_consent;
+mod device_scope;
+mod governed;
+
+async fn deployed_fixture(backend: AuthBackend, directory: PathBuf) -> Fixture {
+    let key = scoplen_crypto::random_key().expect("fresh deployment key");
+    let path = directory.join("deployment.key");
+    let encoded = Zeroizing::new(data_encoding::HEXLOWER.encode(key.as_bytes()));
+    crate::private_material::write_private(&path, &encoded).expect("write private deployment key");
+    let kms = scoplen_store::kms::LocalKeyFile::load(&path).expect("load deployment key");
+    std::fs::remove_file(path).expect("remove loaded deployment key");
+    let audit = scoplen_crypto::generate_ed25519_signing_key().expect("fresh audit key");
+    Fixture::start_with_keys(backend, directory, Arc::new(kms), audit.public_key()).await
+}
+
+async fn deployed_actor(f: &Fixture, username: &str) -> Actor {
+    let keys = crate::test_legacy_identity::AccountFixtureKeys {
+        kem: scoplen_crypto::AccountKemKeyPair::generate().expect("fresh account KEM"),
+        ark: scoplen_crypto::random_key().expect("fresh account root key"),
+        vault_key: scoplen_crypto::random_key().expect("fresh personal vault key"),
+    };
+    register_actor(f, Registration::with_keys(username, &keys)).await
+}
 
 #[derive(Deserialize)]
 struct IssuerFixture {
@@ -143,20 +168,48 @@ impl DeployedIssuer {
     // Drive Auth's public same-origin interaction API until the hosted pages are available.
     async fn authorize(&self, login: &LoginFixture, authorization_url: &[u8]) -> Zeroizing<String> {
         let client = self.https_client();
+        let request = self.request_authorization(&client, authorization_url).await;
+        self.authorize_request(&client, login, &request).await
+    }
+
+    async fn request_authorization(
+        &self,
+        client: &Client,
+        authorization_url: &[u8],
+    ) -> Zeroizing<String> {
         let endpoint =
             url::Url::parse(std::str::from_utf8(authorization_url).expect("OIDC URL is UTF-8"))
                 .expect("parse OIDC URL");
         let issuer = url::Url::parse(&self.issuer).expect("parse configured issuer");
         assert_eq!(endpoint.origin(), issuer.origin());
+        let authorization = client
+            .get(endpoint)
+            .send()
+            .await
+            .unwrap_or_else(|_| panic!("start the standard Auth authorization"));
+        assert_eq!(authorization.status().as_u16(), 200);
+        let authorization = authorization.bytes().await.expect("read authorization");
+        let authorization: serde_json::Value =
+            serde_json::from_slice(&authorization).expect("decode authorization");
+        Zeroizing::new(
+            authorization["request_id"].as_str().expect("authorization request handle").into(),
+        )
+    }
+
+    async fn authorize_request(
+        &self,
+        client: &Client,
+        login: &LoginFixture,
+        request_id: &str,
+    ) -> Zeroizing<String> {
+        let issuer = url::Url::parse(&self.issuer).expect("parse configured issuer");
         let origin = issuer.origin().ascii_serialization();
-        let payload: std::collections::BTreeMap<_, _> =
-            endpoint.query_pairs().into_owned().collect();
         let base = format!("{origin}/v1/auth/oidc-interactions");
         let start = client
-            .post(&base)
+            .post(format!("{base}/from-authorization"))
             .header(header::ORIGIN, &origin)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&payload).unwrap())
+            .body(serde_json::to_vec(&json!({"request_id": request_id})).unwrap())
             .send()
             .await
             .unwrap_or_else(|_| panic!("start the Auth browser interaction"));
@@ -227,16 +280,30 @@ async fn verify_callback(
     authorization_url: &SecretVec,
     cookie: &str,
 ) {
+    let callback = visit_issuer_callback(tls, fixture, login, authorization_url, cookie).await;
+    check_callback(&callback, Some(cookie.split_once('=').unwrap().0));
+}
+
+async fn visit_issuer_callback(
+    tls: &TlsFixture,
+    fixture: &DeployedIssuer,
+    login: &LoginFixture,
+    authorization_url: &SecretVec,
+    cookie: &str,
+) -> Reply {
     let redirect = fixture.authorize(login, authorization_url.as_bytes()).await;
-    let redirect = url::Url::parse(&redirect).expect("parse the returned callback");
+    visit_authorized_redirect(tls, &redirect, cookie).await
+}
+
+async fn visit_authorized_redirect(tls: &TlsFixture, redirect: &str, cookie: &str) -> Reply {
+    let redirect = url::Url::parse(redirect).expect("parse the returned callback");
     assert_eq!(redirect.origin().ascii_serialization(), ORIGIN);
     let navigation = Zeroizing::new(format!(
         "{}?{}",
         redirect.path(),
         redirect.query().expect("callback query")
     ));
-    let callback = visit(tls, &navigation, cookie).await;
-    check_callback(&callback, Some(cookie.split_once('=').unwrap().0));
+    visit(tls, &navigation, cookie).await
 }
 
 async fn activation(
@@ -255,36 +322,33 @@ async fn activation(
     }
     let tls = TlsFixture::start_with_enterprise_identity(
         f,
-        EnterpriseIdentitySettings { trusted_issuers },
+        EnterpriseIdentitySettings { trusted_issuers, ..Default::default() },
     )
     .await;
-    let owner = actor(f, "deployed-issuer-owner").await;
+    let owner = deployed_actor(f, "deployed-issuer-owner").await;
     let org = create_team(f, &owner).await.id;
     let native = create_team(f, &owner).await.id;
     let browser = login(f, &owner.registration).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
     let draft = save_draft(&tls, &browser, org, &primary.issuer).await;
-    test_draft_login(f, &tls, primary, &primary_logins.member, &owner, &browser, &draft).await;
+    test_draft_login(f, &tls, primary, &primary_logins.owner, &owner, &browser, &draft).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
-    let target = primary.target();
-    let (start, cookie) = start_deployed_activation(
+    let (start, original_key, active) = activate_connection(
         &tls,
+        primary,
+        &primary_logins.owner,
         &browser,
         &draft,
-        &target,
-        &primary.client_secret,
-        ExpectedRevision::Empty,
+        &primary.space_id,
     )
     .await;
-    let condition = ("If-None-Match", "*");
-    verify_callback(&tls, primary, &primary_logins.owner, &start.authorization_url, &cookie).await;
-    let original_key = Uuid::now_v7().to_string();
-    let installed = confirm(&tls, &browser, &start.attempt, condition, &original_key).await;
-    let active = connection(&installed, org, ConnectionStatus::Active);
-    assert_eq!(active.target, target);
 
     let member = invite_linked_member(f, &owner, org).await;
-    let linked = link_member(f, &tls, primary, &primary_logins.member, &member, org).await;
+    let primary_login = &primary_logins.member;
+    let linked = link_member(f, &tls, primary, primary_login, &member, org).await;
+    let device = member.registration.payload.device_id;
+    let (retired_proof, retired_cookie) =
+        start_device_proof(&tls, &linked.browser, &linked.link, device).await;
     let replacement = replace_deployed_connection(
         &tls,
         next,
@@ -295,7 +359,8 @@ async fn activation(
         &linked,
     )
     .await;
-    let receipt = confirm(&tls, &browser, &start.attempt, condition, &original_key).await;
+    let receipt =
+        confirm(&tls, &browser, &start.attempt, ("If-None-Match", "*"), &original_key).await;
     assert_eq!(connection(&receipt, org, ConnectionStatus::Active), active);
     let path = format!("/api/v1/orgs/{org}/auth-connection");
     assert_eq!(
@@ -310,9 +375,63 @@ async fn activation(
     assert_eq!(current_team(f, &member, org).await.membership.id, linked.membership.membership_id);
     let relinked = link_member(f, &tls, next, &replacement_logins.member, &member, org).await;
     assert_eq!(relinked.membership, linked.membership);
+    let (current_proof, current_cookie) =
+        start_device_proof(&tls, &relinked.browser, &relinked.link, device).await;
+    let retired_callback = visit_issuer_callback(
+        &tls,
+        primary,
+        primary_login,
+        &retired_proof.authorization_url,
+        &retired_cookie,
+    )
+    .await;
+    check_callback(&retired_callback, None);
+    send(&tls, &linked.browser, "GET", &device_proof_path(&retired_proof.proof), &[], &[])
+        .await
+        .problem(404, "organization.not_found", false);
+    assert_eq!(
+        read_device_proof(&tls, &relinked.browser, &current_proof.proof).await,
+        current_proof.proof
+    );
+    verify_callback(
+        &tls,
+        next,
+        &replacement_logins.member,
+        &current_proof.authorization_url,
+        &current_cookie,
+    )
+    .await;
+    let verified = read_device_proof(&tls, &relinked.browser, &current_proof.proof).await;
+    assert_eq!(verified.attempt.status, DraftLoginStatus::Verified);
     unlink_member(&tls, &relinked).await;
     assert_native_identity_boundary(&tls, &owner, &browser, org, native).await;
     suspend_after_outage(f, &tls, fixture, &owner, &browser, &replacement, native).await;
+}
+
+async fn activate_connection(
+    tls: &TlsFixture,
+    issuer: &DeployedIssuer,
+    login: &LoginFixture,
+    browser: &Browser,
+    draft: &DraftResource,
+    space_id: &str,
+) -> (ActivationStarted, String, ConnectionResource) {
+    let target = ConnectionTarget { space_id: space_id.to_owned(), ..issuer.target() };
+    let (start, cookie) = start_deployed_activation(
+        tls,
+        browser,
+        draft,
+        &target,
+        &issuer.client_secret,
+        ExpectedRevision::Empty,
+    )
+    .await;
+    verify_callback(tls, issuer, login, &start.authorization_url, &cookie).await;
+    let key = Uuid::now_v7().to_string();
+    let installed = confirm(tls, browser, &start.attempt, ("If-None-Match", "*"), &key).await;
+    let active = connection(&installed, draft.organization_id, ConnectionStatus::Active);
+    assert_eq!(active.target, target);
+    (start, key, active)
 }
 
 async fn start_deployed_activation(
@@ -579,7 +698,7 @@ async fn test_draft_login(
 }
 
 async fn invite_linked_member(f: &Fixture, owner: &Actor, org: Uuid) -> Actor {
-    let member = actor(f, "deployed-issuer-member").await;
+    let member = deployed_actor(f, "deployed-issuer-member").await;
     let (invitation, password, _, _) = issue(f, owner, &member, org, vec![TeamRole::Member]).await;
     let accept = format!("/api/v1/orgs/{org}/invitations/{}/accept", invitation.id);
     let body = TeamInvitationAcceptRequest { password }.to_json().unwrap();
@@ -630,6 +749,78 @@ async fn link_member(
     LinkedMember { browser: original, membership, link }
 }
 
+async fn verify_device_proof(
+    tls: &TlsFixture,
+    issuer: &DeployedIssuer,
+    login: &LoginFixture,
+    browser: &Browser,
+    link: &MemberLink,
+    device: Uuid,
+) {
+    let (started, cookie) = start_device_proof(tls, browser, link, device).await;
+    verify_callback(tls, issuer, login, &started.authorization_url, &cookie).await;
+    let verified = read_device_proof(tls, browser, &started.proof).await;
+    assert_eq!(verified.attempt.status, DraftLoginStatus::Verified);
+}
+
+async fn start_device_proof(
+    tls: &TlsFixture,
+    browser: &Browser,
+    link: &MemberLink,
+    device: Uuid,
+) -> (DeviceProofStarted, Zeroizing<String>) {
+    let membership = link.membership;
+    let organization = membership.organization_id;
+    let reply =
+        send(tls, browser, "GET", &format!("/api/v1/orgs/{organization}/auth-link"), &[], &[])
+            .await;
+    let connection = SelfLinkStatus::from_http_json(&reply.body, membership, metadata(&reply))
+        .unwrap()
+        .connection
+        .unwrap();
+    let root = format!("/api/v1/orgs/{organization}/auth-proof/attempts");
+    let reply = send(
+        tls,
+        browser,
+        "POST",
+        &root,
+        &start_headers(("If-Match", &connection.etag())),
+        json!({"device_id": device}).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(reply.status, 201);
+    let started = DeviceProofStarted::from_http_json(
+        &reply.body,
+        membership,
+        device,
+        link.id,
+        &connection,
+        metadata(&reply),
+    )
+    .unwrap();
+    let cookie = Zeroizing::new(
+        reply.header("set-cookie").expect("device proof cookie").split(';').next().unwrap().into(),
+    );
+    (started, cookie)
+}
+
+fn device_proof_path(proof: &DeviceProofAttempt) -> String {
+    format!(
+        "/api/v1/orgs/{}/auth-proof/attempts/{}",
+        proof.attempt.membership.organization_id, proof.attempt.id
+    )
+}
+
+async fn read_device_proof(
+    tls: &TlsFixture,
+    browser: &Browser,
+    proof: &DeviceProofAttempt,
+) -> DeviceProofAttempt {
+    let reply = send(tls, browser, "GET", &device_proof_path(proof), &[], &[]).await;
+    assert_eq!(reply.status, 200);
+    DeviceProofAttempt::from_http_json(&reply.body, proof, metadata(&reply)).unwrap()
+}
+
 async fn read_member_link(
     tls: &TlsFixture,
     browser: &Browser,
@@ -662,7 +853,7 @@ async fn sqlite_deployed_issuer_native_boundary() {
     let fixture = IssuerFixture::load();
     let directory = directory();
     let store = SqliteStore::open(&directory.join("store.sqlite")).await.expect("owned SQLite");
-    let f = Fixture::start(AuthBackend::Sqlite(Arc::new(store)), directory).await;
+    let f = deployed_fixture(AuthBackend::Sqlite(Arc::new(store)), directory).await;
     activation(&f, &fixture, &fixture.primary.sqlite, &fixture.replacement.sqlite).await;
     f.close().await;
 }
@@ -673,7 +864,7 @@ async fn sqlite_deployed_issuer_native_boundary() {
 async fn postgres_deployed_issuer_native_boundary() {
     let fixture = IssuerFixture::load();
     let (store, admin, schema, _) = crate::account_entry::tests::postgres_fixture().await;
-    let f = Fixture::start(AuthBackend::Postgres(Arc::new(store)), directory()).await;
+    let f = deployed_fixture(AuthBackend::Postgres(Arc::new(store)), directory()).await;
     activation(&f, &fixture, &fixture.primary.postgres, &fixture.replacement.postgres).await;
     f.close().await;
     crate::account_entry::tests::postgres_cleanup(admin, schema).await;
@@ -694,13 +885,13 @@ async fn postgres_deployed_issuer_recovers_unconfirmed_activation() {
     database.query_pairs_mut().append_pair("application_name", &application);
     let proxy = LostCommitProxy::start(database.as_str()).await;
     let proxied = scoplen_store::PostgresStore::connect(&proxy.database_url).await.unwrap();
-    let f = Fixture::start(AuthBackend::Postgres(Arc::new(proxied)), directory()).await;
+    let f = deployed_fixture(AuthBackend::Postgres(Arc::new(proxied)), directory()).await;
     let tls = TlsFixture::start_with_enterprise_identity(
         &f,
-        EnterpriseIdentitySettings { trusted_issuers: vec![issuer.trust()] },
+        EnterpriseIdentitySettings { trusted_issuers: vec![issuer.trust()], ..Default::default() },
     )
     .await;
-    let owner = actor(&f, "deployed-issuer-unconfirmed").await;
+    let owner = deployed_actor(&f, "deployed-issuer-unconfirmed").await;
     let org = create_team(&f, &owner).await.id;
     let native = create_team(&f, &owner).await.id;
     let original = login(&f, &owner.registration).await;

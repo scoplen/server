@@ -66,7 +66,7 @@ async fn single_subject_winner(f: &Fixture) {
     let link = MemberLink::from_http_json(&won.body, context, metadata(&won)).unwrap();
     lost.problem(409, "organization.conflict", false);
     let conflict = std::str::from_utf8(&lost.body).unwrap();
-    assert!(!conflict.contains("opaque-human"));
+    assert!(!conflict.contains(crate::oidc::provider_test::SUBJECT));
     assert!(!conflict.contains(&link.id.to_string()));
     assert!(!conflict.contains(&link.membership.membership_id.to_string()));
     assert_eq!(f.count("SELECT count(*) FROM organization_auth_links").await, 1);

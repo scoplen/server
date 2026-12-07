@@ -330,19 +330,22 @@ test("Account public transport confines routes and omits cookies while signing e
   assert.equal(calls, 1);
 });
 
-test("only the three provider ceremony starts accept callback cookies in Account transport", async () => {
+test("only exact provider ceremony starts accept callback cookies in Account transport", async () => {
   const client = new AccountClient(
     origin,
     loginBoundary(await AccountProofKey.create()),
   );
   await client.signIn("qa.owner", password());
   const root = `/api/v1/orgs/${org}/auth-connection`;
+  const governance = `/api/v1/orgs/${org}/auth-governance`;
   const activations = `${root}/activations`;
   const attempt = `${activations}/019a0000-0000-7000-8000-000000000002`;
   const draftTest = `${root}-draft/test-login`;
   const link = `/api/v1/orgs/${org}/auth-link`;
   const linkAttempt = `${link}/attempts/019a0000-0000-7000-8000-000000000002`;
   const named = `/api/v1/orgs/${org}/members/019a0000-0000-7000-8000-000000000003/auth-link`;
+  const proofRoot = `/api/v1/orgs/${org}/auth-proof`;
+  const proofAttempt = `${proofRoot}/attempts/019a0000-0000-7000-8000-000000000004`;
   const cases = [
     ["GET", link, false],
     ["DELETE", link, false],
@@ -353,6 +356,12 @@ test("only the three provider ceremony starts accept callback cookies in Account
     ["POST", `${linkAttempt}/confirm`, false],
     ["GET", named, false],
     ["DELETE", named, false],
+    ["GET", `${proofRoot}/devices?limit=50`, false],
+    ["POST", `${proofRoot}/attempts`, true],
+    ["POST", `${proofRoot}/attempts?`, false],
+    ["POST", `${proofRoot}/attempts?unexpected=1`, false],
+    ["GET", proofAttempt, false],
+    ["DELETE", proofAttempt, false],
     ["POST", draftTest, true],
     ["GET", root, false],
     ["POST", activations, true],
@@ -362,6 +371,9 @@ test("only the three provider ceremony starts accept callback cookies in Account
     ["DELETE", attempt, false],
     ["POST", `${attempt}/confirm`, false],
     ["POST", `${root}/suspend`, false],
+    ["GET", governance, false],
+    ["PUT", governance, false],
+    ["DELETE", governance, false],
   ] as const;
   const requests: Array<{ url: string; init?: RequestInit }> = [];
   mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {

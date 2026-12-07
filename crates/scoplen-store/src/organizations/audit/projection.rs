@@ -147,6 +147,9 @@ fn classification(
             (Scoplen, "generation", Some(Kind::AuthConnectionDraft), ActorKind::Either)
         }
         "organization.auth_link_started"
+        | "organization.auth_device_proof_started"
+        | "organization.auth_device_proof_finished"
+        | "organization.auth_device_proof_abandoned"
         | "organization.auth_link_finished"
         | "organization.auth_link_abandoned"
         | "organization.auth_link_confirmed"
@@ -162,6 +165,11 @@ fn classification(
         }
         "organization.user_ca_krl_activated" => {
             (Authorization, "authority_id", Some(Kind::CertificateAuthority), ActorKind::System)
+        }
+        "organization.auth_governance_enabled"
+        | "organization.auth_governance_disabled"
+        | "organization.auth_governance_needs_review" => {
+            (Authorization, "organization_id", Some(Kind::Organization), ActorKind::Browser)
         }
         "organization.certificate_issued" => {
             (Authorization, "certificate_id", Some(Kind::Certificate), ActorKind::Device)

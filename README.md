@@ -523,8 +523,31 @@ while that sign-in remains eligible.
 Members can remove their association with **Unlink identity → Confirm removal**.
 A current Owner can open the active member in **Members**, check the named identity
 link, then choose **Withdraw member link → Confirm removal**. Removal leaves native
-membership and its access policy in place. Linked sign-in, externally governed access,
-and provider-driven offboarding require separate support.
+membership and its access policy in place and invalidates the withdrawn link's device
+sign-ins.
+
+After linking, use **Device sign-in → Show enrolled devices** in the same settings.
+Select the device that will request SSH certificates and start from a fresh Scoplen
+password sign-in. Sign in at the provider in a separate tab, then check the result
+in the original tab. Each device requires its own proof. The result displays when
+the evidence expires.
+
+A team can require a recent verified sign-in when it issues a certificate for a Host.
+Add a Cedar rule scoped to the selected Host. For example, replace the example UUID
+with that Host's ID to require authentication within the last five minutes:
+
+```cedar
+forbid(principal, action == Action::"connect", resource == Host::"019a0000-0000-7000-8000-000000000001")
+when {
+    !(context has sso_age_seconds) ||
+    (context has sso_age_seconds && context.sso_age_seconds > 300)
+};
+```
+
+The restriction applies when requesting a certificate or recovering the original
+issuance result. Already issued certificates follow their existing expiry and
+revocation rules. Online Auth governance and provider-driven offboarding have separate
+setup and acceptance.
 
 Deployment operators can prepare `[[enterprise_identity.trusted_issuers]]` entries with
 the exact issuer, the approved IPv4 or IPv6 CIDRs, and an optional `ca_certificate` PEM
@@ -532,6 +555,30 @@ bundle. Use identical entries on all API replicas. Run `spl-server --validate-co
 to check these settings locally. The browser test still requires the server-side provider
 exchange and callback. Server application logs omit HTTP and TLS wire traces, including
 when trace-level logging is enabled.
+
+For an optional governance deployment, admit the authorization server plane in a separate
+`[[enterprise_identity.trusted_server_planes]]` entry. Set `issuer` to the exact reviewed
+login issuer, `origin` to its canonical HTTPS server-plane origin without a trailing
+slash, `addresses` to the allowed CIDRs, and `ca_certificate` to a PEM file if required.
+Run `spl-server --validate-config` on the same settings used by all API replicas.
+
+In the team Console, open **SSH certificate governance** in the Auth connection panel.
+Read the current status, then review the selected Auth Space and enter its dedicated
+application API key to require Auth for certificate issuance. Changes require a current
+Owner who signed in to Scoplen with their password within the last five minutes. If the
+login connection is replaced or suspended, read the governance status again. The
+requirement stays in effect until an Owner verifies a new key or explicitly removes it.
+
+An Owner with a native Account-browser session and `auth-governance:manage`
+can read or change `/api/v1/orgs/{org}/auth-governance`. Enable it with a `PUT` containing
+the reviewed active login `connection_revision` and a dedicated Auth `api_key`. Use
+`If-None-Match: *` for initial enablement and the current strong `If-Match` for
+replacement. The server verifies the reviewed installation before saving the encrypted
+key. Both new certificate requests and recovery of a previous result require live Auth
+permission for every target Host. A login revision change retires the key and keeps the
+requirement armed pending review. To disable it, send `DELETE` with the current ETag.
+Both writes require the exact browser Origin and a native password sign-in within
+five minutes. After an uncertain write, read the current setting before resubmitting.
 
 API clients use `/api/v1/orgs/{org}/auth-connection-draft`. Use a Device or Account-browser session with
 `auth-drafts:manage` and a fresh DPoP proof. Current Organization policy must permit the
@@ -603,6 +650,11 @@ reviewed human sign-in. The Host ID is the lowercase UUIDv7 from the selected Or
 Auth, register `scoplen.ssh:issue_certificate` and grant it to the test account's human member in
 the selected Space. The probe checks that exact Host and Space online and includes `decision_id`
 on success. It leaves team policy and certificate issuance unchanged.
+
+Repeat `--probe-host` to review several Hosts in one call. The command checks up to
+100 distinct Hosts in the order supplied and prints their decision IDs only when Auth
+allows every Host. A partial, refused or unavailable result returns a failure without a
+decision report.
 
 ## Repository shape
 
@@ -1343,9 +1395,13 @@ cargo test -p scoplen-server --lib --features postgres-integration deployed_issu
 
 The cases exercise the public Auth interaction API and Scoplen's mounted callback. The
 original browser family verifies a draft test before explicitly activating the connection.
-The Owner verifies the second client while the original revision and member link remain active,
-then confirms the replacement. The member retains native access and can link a new identity.
-The Owner retrieves the original activation receipt and verifies the replacement remains current.
+The linked member starts a Device sign-in while the original revision and member link are
+active. The Owner verifies and confirms the replacement, then retrieves the original
+activation receipt while the replacement remains current. The member keeps native access,
+links a new identity and starts a separate Device sign-in. The original issuer's callback
+is rejected and its attempt becomes inaccessible. The new attempt stays pending until the
+replacement issuer verifies it. The Device ceremony requests OIDC `max_age=43200` and
+requires a signed authentication time.
 The member explicitly unlinks the new identity. The Owner suspends the connection during the
 replacement issuer outage, recovers the same result in the original browser family,
 and confirms a separate family can read the current revision without replaying its receipt.
@@ -1360,6 +1416,82 @@ original browser receives `organization.commit_outcome_unknown`. During the issu
 second browser family suspends the connection. Only the original family can recover its
 confirmation with the exact request and idempotency key. Recovery returns the activation
 receipt, leaves the suspension current, and preserves native access.
+
+To run the governed certificate cases against the primary disposable issuer, install the
+registered confidential application in two independent Auth Spaces. Configure a dedicated server-plane
+key and a SCIM directory for each Space. For each store, use distinct activation and linked
+human Accounts. The linked Account must initially have one active directory-managed human
+member authorized for SSH certificate issuance in that Space.
+
+Set `SCOPLEN_ACCEPTANCE_GOVERNANCE_FIXTURE` to a private JSON file. Its `server_plane` is
+the trusted local HTTPS server-plane origin, and `ssh_image` is the local image built with
+`scripts/Dockerfile.krl-acceptance`. Both `primary` and `secondary` contain `space_id`,
+`api_key`, `directory_id`, `directory_token`, and separate `sqlite` and `postgres`
+objects. Each object contains `activation_login`, `login` (both with `email` and
+`password`), and the linked Account's `scim_user_id`.
+
+In the primary Space, use the public members API to create an unbound human member for
+each store. Leave these extra members without grants or group memberships. Put a
+`binding_admin` object at the root of the same fixture with these fields:
+
+- `principal_origin` is the canonical `https://localhost[:port]` origin of the issuer's
+  principal plane. Its certificate must be valid for localhost with the issuer's test CA.
+- `sqlite` and `postgres` each contain `member_id` for the extra member and `user_id`
+  for that store's primary linked Auth Account, plus `admin_login` (email and password),
+  `admin_member_id` and the Base32 `totp_secret` for a separate disposable administrator
+  with binding list, create and revoke authority. Obtain identifiers through the public
+  members and member-bindings APIs. Reserve one administrator and factor per store.
+  The test signs in through the principal plane, selects that administrator's member
+  when rotating the refresh token before each operation, and signs out after revocation.
+
+```sh
+cargo test --locked -p scoplen-server --lib --features postgres-integration deployed_issuer_governs_team_certificates -- --ignored --test-threads=1
+```
+
+The test adds a one-hour UTC binding after a request-specific step-up, checks refusal of
+both the recorded receipt and a fresh issuance, then revokes that binding after a second
+step-up. The original member can then recover the receipt and obtain a new certificate.
+Each run generates its Scoplen deployment and Account keys. The SSH and SFTP probes use
+the private key matching the fresh public key in the certificate request.
+SCIM deactivation withdraws the final binding. The independent governed and native teams
+continue to recover receipts and issue certificates throughout the binding changes.
+When certificate admission returns a retryable, no-change rate limit, the test waits
+for the reported `Retry-After` and retries the same operation ID once.
+Use fresh disposable fixtures or restore the primary directory users and revoke any
+remaining extra binding through the public APIs before repeating a failed run.
+
+To check governance from the shipped Owner Console, use the same disposable Auth
+fixtures and point `SCOPLEN_ACCEPTANCE_CONSOLE_ASSETS` at the built Console `dist`
+directory. Set `SCOPLEN_ACCEPTANCE_CHROMIUM` to a local Chromium executable and
+`SCOPLEN_ACCEPTANCE_PLAYWRIGHT_MODULE` to the absolute path of the test runner's
+`playwright-core/index.mjs`. Use Node 24. The browser maps the test origin to its
+private loopback listener and uses the certificate pin for that fixture.
+
+```sh
+cargo test --locked -p scoplen-server --lib --features postgres-integration sqlite_deployed_issuer_owner_console -- --ignored --test-threads=1 --nocapture
+```
+
+To exercise the human consent boundary, set `SCOPLEN_ACCEPTANCE_AGENT_FIXTURE`
+to a private JSON file with an `issuer` object matching the primary issuer
+fixture and a `credential` with the disposable Agent's `member_id` and
+`access_token`. Create the Agent through Auth's public APIs in that issuer's
+selected Space and exchange its key for an access token for the default Auth
+application audience. The test confirms the Agent's identity through UserInfo,
+checks that human OIDC consent refuses that credential, then completes the same
+authorization request through the linked human's normal sign-in.
+
+```sh
+cargo test --locked -p scoplen-server --lib --features postgres-integration deployed_issuer_rejects_agent_consent -- --ignored --test-threads=1
+```
+
+Run `deployed_issuer_scopes_device_proof_to_team` with the same Cargo options and the
+`SCOPLEN_ACCEPTANCE_ISSUER_FIXTURE` file for two independent HTTPS issuer origins.
+Both teams require a recent linked sign-in under local Cedar policy. The same Account
+and enrolled Device can obtain a certificate in the first team after sign-in there.
+The second team refuses issuance while its own sign-in is pending, then issues only
+after that team verifies sign-in through its configured issuer. Both cases verify the
+first certificates against their respective team CAs and recover the first team's
+original receipt after the second team's sign-in.
 
 The SQLite database is `scoplen.sqlite` in `server.data_dir`; migrations run before SQLite-backed
 roles start, and a migration failure stops startup. Before a pooled SQLite connection becomes

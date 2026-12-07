@@ -3,11 +3,13 @@
 
 use super::*;
 use axum::{Extension, body::Body, extract::ConnectInfo, http::Request};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper_util::rt::TokioIo;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
 };
+use sha2::{Digest, Sha256};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 mod personal;
@@ -16,6 +18,7 @@ pub(super) use personal::personal_sync_after_revocation;
 pub(super) struct TlsFixture {
     address: SocketAddr,
     roots: RootCertStore,
+    certificate_pin: String,
     task: JoinHandle<()>,
 }
 
@@ -34,16 +37,39 @@ impl TlsFixture {
         f: &Fixture,
         settings: crate::EnterpriseIdentitySettings,
     ) -> Self {
+        Self::start_with_routes(f, settings, Router::new()).await
+    }
+
+    pub(super) async fn start_with_console(
+        f: &Fixture,
+        settings: crate::EnterpriseIdentitySettings,
+        assets: &std::path::Path,
+    ) -> Self {
+        Self::start_with_routes(f, settings, crate::console::router(assets, true).await).await
+    }
+
+    pub(super) fn browser_endpoint(&self) -> (u16, &str) {
+        (self.address.port(), &self.certificate_pin)
+    }
+
+    async fn start_with_routes(
+        f: &Fixture,
+        settings: crate::EnterpriseIdentitySettings,
+        routes: Router,
+    ) -> Self {
         let app = Fixture::app(
             &f.backend,
             &f.directory,
-            test_kms(),
+            f.kms.clone(),
             f.notifications.clone(),
             scoplen_sync::http::ReadBodyLimits::default(),
             settings,
-        );
+            f.audit_verification_key,
+        )
+        .merge(routes);
         let rcgen::CertifiedKey { cert, key_pair } =
             rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
+        let certificate_pin = STANDARD.encode(Sha256::digest(key_pair.public_key_der()));
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
         let mut config = ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -76,7 +102,7 @@ impl TlsFixture {
                 }
             }
         });
-        Self { address, roots, task }
+        Self { address, roots, certificate_pin, task }
     }
 
     pub(super) async fn get(&self, actor: &Actor, path: &str) -> Reply {

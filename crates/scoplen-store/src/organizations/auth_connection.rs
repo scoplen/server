@@ -208,6 +208,10 @@ macro_rules! auth_connections {
                 let membership = membership.as_ref().map(|id| id.as_bytes().as_slice());
                 sqlx::query("DELETE FROM organization_auth_link_attempts WHERE organization_id=$1 AND membership_id=COALESCE($2,membership_id)")
                     .bind(organization).bind(membership).execute(&mut **tx).await?;
+                sqlx::query("DELETE FROM organization_auth_device_attempts WHERE organization_id=$1 AND membership_id=COALESCE($2,membership_id)")
+                    .bind(organization).bind(membership).execute(&mut **tx).await?;
+                sqlx::query("DELETE FROM organization_auth_device_proofs WHERE organization_id=$1 AND membership_id=COALESCE($2,membership_id)")
+                    .bind(organization).bind(membership).execute(&mut **tx).await?;
                 if retire_links {
                     sqlx::query(
                         "UPDATE organization_memberships SET auth_link_generation=auth_link_generation+1
@@ -269,6 +273,7 @@ macro_rules! auth_connections {
                 sqlx::query("DELETE FROM organization_auth_connection_activations WHERE organization_id=$1")
                     .bind(organization.as_bytes().as_slice()).execute(&mut *tx).await?;
                 Self::fence_organization_auth_links(&mut tx, organization, None, false).await?;
+                Self::retire_organization_governance(&mut tx, organization, session).await?;
                 Self::record_transition_receipt(&mut tx, &receipt, &body, now).await?;
                 let event = actor_audit(session, serde_json::json!({
                     "action": "organization.auth_connection_suspended",

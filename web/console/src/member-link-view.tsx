@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useId, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { ConnectionTarget } from "./auth-connection-view.tsx";
+import {
+  DeviceProofPanel,
+  type DeviceProofActivity,
+} from "./device-proof-view.tsx";
 import { requestFeedback } from "./feedback.ts";
 import { useLocale } from "./locale.tsx";
 import { MemberLinkActions } from "./member-link.ts";
@@ -32,6 +43,15 @@ export function MemberLinkPanel({
   const controller = useRef<MemberLinkActions | null>(null);
   const running = useRef(false);
   const [busy, setBusy] = useState(false);
+  const [deviceWork, setDeviceWork] = useState<DeviceProofActivity>({
+    busy: false,
+    pending: false,
+  });
+  const deviceWorkRef = useRef(deviceWork);
+  const onDeviceActivity = useCallback((activity: DeviceProofActivity) => {
+    deviceWorkRef.current = activity;
+    setDeviceWork(activity);
+  }, []);
   const [failure, setFailure] = useState<unknown>();
   const [notice, setNotice] = useState("");
   const [review, setReview] = useState<{ linkId: string } | "discard">();
@@ -40,7 +60,7 @@ export function MemberLinkPanel({
   const status = workflow?.current,
     candidate = workflow?.candidate,
     link = status?.link;
-  const blocked = disabled || busy;
+  const blocked = disabled || busy || deviceWork.busy;
   const revision = status?.connection;
   const wait = workflow?.waitRemaining ?? 0;
   const remaining = workflow?.remaining ?? 0;
@@ -49,7 +69,9 @@ export function MemberLinkPanel({
   useEffect(() => {
     const actions = new MemberLinkActions(api, organization, membership, named);
     controller.current = actions;
-    handle.current = { hasLocalWork: () => actions.hasLocalWork };
+    handle.current = {
+      hasLocalWork: () => actions.hasLocalWork || deviceWorkRef.current.pending,
+    };
     setBusy(false);
     setFailure(undefined);
     setNotice("");
@@ -64,6 +86,9 @@ export function MemberLinkPanel({
     };
   }, [api, organization, membership, named, handle, onBusy, generation]);
   useEffect(() => {
+    onBusy(busy || deviceWork.busy);
+  }, [busy, deviceWork.busy, onBusy]);
+  useEffect(() => {
     const next = Math.min(...[remaining, wait, recover].filter((v) => v > 0));
     if (!Number.isFinite(next)) return;
     const timer = window.setTimeout(
@@ -77,10 +102,9 @@ export function MemberLinkPanel({
     message = "",
   ) {
     const actions = controller.current;
-    if (!actions || disabled || running.current) return;
+    if (!actions || blocked || running.current) return;
     running.current = true;
     setBusy(true);
-    onBusy(true);
     setFailure(undefined);
     setReview(undefined);
     setNotice("");
@@ -93,7 +117,6 @@ export function MemberLinkPanel({
       if (controller.current === actions) {
         running.current = false;
         setBusy(false);
-        onBusy(false);
       }
     }
   }
@@ -101,7 +124,7 @@ export function MemberLinkPanel({
     <section
       className="editor form-fields"
       aria-labelledby={heading}
-      aria-busy={busy}
+      aria-busy={busy || deviceWork.busy}
     >
       <h2 id={heading}>
         {named
@@ -118,7 +141,7 @@ export function MemberLinkPanel({
         <button
           type="button"
           className="secondary"
-          disabled={blocked}
+          disabled={blocked || deviceWork.pending}
           onClick={() => void run((w) => w.read())}
         >
           {t("Check current link", "查看当前关联")}
@@ -207,6 +230,15 @@ export function MemberLinkPanel({
             </div>
           )}
         </div>
+      )}
+      {!named && link && revision && (
+        <DeviceProofPanel
+          api={api}
+          link={link}
+          connection={revision}
+          disabled={disabled || busy || Boolean(review)}
+          onActivity={onDeviceActivity}
+        />
       )}
       {wait > 0 && (
         <p role="status">

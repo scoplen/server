@@ -4,6 +4,8 @@ import type {
   AuthConnectionCandidate,
   AuthConnectionDraftResource,
   AuthConnectionResource,
+  OrganizationAuthGovernanceEnable,
+  OrganizationAuthGovernanceSetting,
 } from "./generated/api.ts";
 import {
   draftIssuer,
@@ -18,7 +20,7 @@ import {
   type ApiResponse,
   type TeamApi,
 } from "./team.ts";
-import { object, text, uuid } from "./wire.ts";
+import { object, strictJson, text, uuid } from "./wire.ts";
 
 type CandidateInput = Omit<AuthConnectionCandidate, "draft_generation">;
 type Condition = { etag: string } | { ifNoneMatch: "*" };
@@ -140,18 +142,82 @@ function missing(error: unknown) {
   );
 }
 
+const governanceResponse = { maximum: 4096, decode: strictJson };
+
+function governanceSetting(
+  reply: ApiResponse,
+  org: string,
+  expectedConnection?: string,
+  previous?: string,
+): OrganizationAuthGovernanceSetting {
+  try {
+    const fields = object(reply.value);
+    const revision = uuid(fields.revision);
+    if (
+      Object.keys(fields).length !== 6 ||
+      uuid(fields.organization_id) !== org ||
+      reply.etag !== `"${revision}"` ||
+      (expectedConnection &&
+        (fields.status !== "enabled" ||
+          fields.connection_revision !== expectedConnection ||
+          revision === previous))
+    )
+      throw new Error("Mismatched governance setting.");
+    if (
+      fields.status === "disabled" &&
+      fields.connection_revision === null &&
+      fields.application_id === null &&
+      fields.installation_id === null
+    )
+      return {
+        organization_id: org,
+        revision,
+        status: "disabled",
+        connection_revision: null,
+        application_id: null,
+        installation_id: null,
+      };
+    const status = fields.status;
+    const connection_revision = uuid(fields.connection_revision);
+    const application_id = text(fields.application_id);
+    const installation_id = text(fields.installation_id);
+    if (
+      (status !== "enabled" && status !== "needs_review") ||
+      !/^app_[a-zA-Z0-9]{1,124}$/.test(application_id) ||
+      !/^ins_[a-zA-Z0-9]{1,124}$/.test(installation_id)
+    )
+      throw new Error("Invalid governance setting.");
+    return {
+      organization_id: org,
+      revision,
+      status,
+      connection_revision,
+      application_id,
+      installation_id,
+    };
+  } catch {
+    throw new RequestFailure(
+      "invalid_response",
+      200,
+      Boolean(expectedConnection),
+    );
+  }
+}
+
 export class AuthConnectionActions {
   readonly #api: TeamApi;
   readonly #account: string;
   readonly #generation: number | undefined;
   readonly #org: string;
   readonly #path: string;
+  readonly #governancePath: string;
   #disposed = false;
   #busy = false;
   #candidate?: Candidate;
   #waitUntil = 0;
   #pending?: Transition;
   current: AuthConnectionResource | null | undefined;
+  governance: OrganizationAuthGovernanceSetting | null | undefined;
   receipt: AuthConnectionResource | undefined;
 
   constructor(api: TeamApi, org: string) {
@@ -160,6 +226,7 @@ export class AuthConnectionActions {
     this.#generation = api.transport.sessionGeneration;
     this.#org = uuid(org);
     this.#path = `/api/v1/orgs/${this.#org}/auth-connection`;
+    this.#governancePath = `/api/v1/orgs/${this.#org}/auth-governance`;
   }
   get candidate() {
     return this.candidateRemaining > 0 ? this.#candidate : undefined;
@@ -191,6 +258,7 @@ export class AuthConnectionActions {
   dispose() {
     this.#disposed = true;
     this.current = undefined;
+    this.governance = undefined;
     this.receipt = undefined;
     this.#candidate = undefined;
     this.#pending = undefined;
@@ -220,6 +288,7 @@ export class AuthConnectionActions {
   async readCurrent() {
     await this.#run(async () => {
       this.current = undefined;
+      this.governance = undefined;
       try {
         const reply = await this.#api.transport.request("GET", this.#path);
         this.#check();
@@ -230,6 +299,86 @@ export class AuthConnectionActions {
         this.current = null;
       }
       this.receipt = undefined;
+    });
+  }
+  async #readGovernance() {
+    this.governance = undefined;
+    try {
+      const reply = await this.#api.transport.request(
+        "GET",
+        this.#governancePath,
+        governanceResponse,
+      );
+      this.#check();
+      this.governance = governanceSetting(reply, this.#org);
+    } catch (error) {
+      if (!missing(error)) throw error;
+      this.#check();
+      this.governance = null;
+    }
+  }
+  async readGovernance() {
+    await this.#run(() => this.#readGovernance());
+  }
+  async enableGovernance(connectionRevision: string, secret: string) {
+    await this.#run(async () => {
+      if (
+        this.governance === undefined ||
+        this.current?.data.status !== "active" ||
+        this.current.id !== connectionRevision ||
+        this.#pending ||
+        this.candidate
+      )
+        throw new RequestFailure("governance_review_required");
+      if (
+        secret.length > 1024 ||
+        !/^ply_sk_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(secret)
+      )
+        throw new RequestFailure("invalid_governance_key");
+      const previous = this.governance?.revision;
+      const condition: Condition = previous
+        ? { etag: `"${previous}"` }
+        : { ifNoneMatch: "*" };
+      const body: OrganizationAuthGovernanceEnable = {
+        connection_revision: connectionRevision,
+        api_key: secret,
+      };
+      this.governance = undefined;
+      const reply = await this.#api.transport.request(
+        "PUT",
+        this.#governancePath,
+        {
+          ...condition,
+          ...governanceResponse,
+          body,
+        },
+      );
+      this.#check();
+      this.governance = governanceSetting(
+        reply,
+        this.#org,
+        connectionRevision,
+        previous,
+      );
+    });
+  }
+  async disableGovernance(revision: string) {
+    await this.#run(async () => {
+      if (
+        !this.governance ||
+        this.governance.status === "disabled" ||
+        this.governance.revision !== revision ||
+        this.#pending ||
+        this.candidate
+      )
+        throw new RequestFailure("governance_review_required");
+      this.governance = undefined;
+      await this.#api.transport.request("DELETE", this.#governancePath, {
+        etag: `"${revision}"`,
+        success: 204,
+      });
+      this.#check();
+      await this.#readGovernance();
     });
   }
   #condition(): Condition {
@@ -454,6 +603,7 @@ export class AuthConnectionActions {
   async #submit(recovery: boolean) {
     const original = this.#pending!;
     this.current = undefined;
+    this.governance = undefined;
     this.receipt = undefined;
     try {
       const reply = await this.#api.transport.request("POST", original.path, {

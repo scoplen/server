@@ -2,3 +2,5 @@
 //! Control-plane services. No Account entry authority is granted to deployment Operators.
 
 #![forbid(unsafe_code)]
+
+pub mod governance;

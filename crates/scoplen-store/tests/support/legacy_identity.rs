@@ -19,23 +19,38 @@ pub struct LegacyIdentity {
     pub wrapped_personal_vault_key: Vec<u8>,
 }
 
+pub struct AccountFixtureKeys {
+    pub kem: AccountKemKeyPair,
+    pub ark: SecretBytes<32>,
+    pub vault_key: SecretBytes<32>,
+}
+
+impl AccountFixtureKeys {
+    pub fn legacy() -> Self {
+        Self {
+            kem: AccountKemKeyPair::from_private_bytes(&[4; 32]).expect("account KEM"),
+            ark: SecretBytes::new([11; 32]),
+            vault_key: SecretBytes::new([8; 32]),
+        }
+    }
+}
+
 impl LegacyIdentity {
     pub fn new(signing: &Ed25519SigningKey, client: &P256SigningKey) -> Self {
         let device_kem = DeviceKemKeyPair::from_private_bytes(&[3; 32]).expect("device KEM");
-        Self::with_device_kem(signing, client, &device_kem)
+        Self::with_keys(signing, client, &device_kem, &AccountFixtureKeys::legacy())
     }
 
-    pub fn with_device_kem(
+    pub fn with_keys(
         signing: &Ed25519SigningKey,
         client: &P256SigningKey,
         device_kem: &DeviceKemKeyPair,
+        keys: &AccountFixtureKeys,
     ) -> Self {
         let account_id = Uuid::now_v7();
         let device_id = Uuid::now_v7();
         let personal_vault_id = Uuid::now_v7();
-        let kem = AccountKemKeyPair::from_private_bytes(&[4; 32]).expect("account KEM");
-        let ark = SecretBytes::new([11; 32]);
-        let vault_key = SecretBytes::new([8; 32]);
+        let AccountFixtureKeys { kem, ark, vault_key } = keys;
         let mut key_bundle_update = SyncAccountKeyBundleUpdate {
             revision: 1,
             device_wraps: vec![SyncAccountDeviceWrap {
@@ -44,24 +59,24 @@ impl LegacyIdentity {
                     account_id,
                     device_id,
                     device_kem.public_key(),
-                    &ark,
+                    ark,
                 )
                 .expect("device wrap")
                 .encode()
                 .to_vec(),
             }],
-            account_signing_key: AccountSigningKeyWrap::seal(account_id, &ark, signing)
+            account_signing_key: AccountSigningKeyWrap::seal(account_id, ark, signing)
                 .expect("signing wrap")
                 .encode()
                 .to_vec(),
-            account_kem_key: AccountKemKeyWrap::seal(account_id, &ark, &kem)
+            account_kem_key: AccountKemKeyWrap::seal(account_id, ark, kem)
                 .expect("KEM wrap")
                 .encode()
                 .to_vec(),
             recovery_blob: RecoveryBlob::wrap(
                 &RecoveryKey::generate().expect("recovery key"),
                 account_id,
-                &ark,
+                ark,
             )
             .expect("recovery wrap")
             .encode()
@@ -90,8 +105,8 @@ impl LegacyIdentity {
                 account_id,
                 personal_vault_id,
                 1,
-                &ark,
-                &vault_key,
+                ark,
+                vault_key,
             )
             .expect("Personal wrap")
             .encode()

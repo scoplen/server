@@ -16,7 +16,10 @@ use thiserror::Error;
 use crate::roles::resolve_roles;
 
 mod enterprise_identity;
-pub use enterprise_identity::{EnterpriseIdentitySettings, TrustedIssuerSettings};
+pub use enterprise_identity::{
+    EnterpriseIdentitySettings, TrustedIssuerSettings, TrustedServerPlaneSettings,
+};
+pub(crate) use enterprise_identity::{IssuerCa, networks, read_ca};
 
 /// Server configuration loaded from TOML and environment overrides.
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -39,6 +39,8 @@ mod audit;
 mod auth_connection;
 mod auth_connection_draft;
 mod auth_draft_login;
+mod auth_governance;
+mod device_proof;
 mod grants;
 mod group_policy;
 mod inventory;
@@ -86,7 +88,9 @@ pub(crate) fn router(
         .merge(auth_connection::routes())
         .merge(auth_connection_draft::routes())
         .merge(auth_draft_login::routes())
+        .merge(auth_governance::routes())
         .merge(member_link::routes())
+        .merge(device_proof::routes())
         .merge(inventory::routes())
         .merge(group_policy::routes())
         .merge(grants::routes())
