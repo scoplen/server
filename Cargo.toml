@@ -24,7 +24,7 @@ authors = ["Scoplen maintainers"]
 [workspace.dependencies]
 axum = { version = "0.8.4", features = ["ws", "http2"] }
 bytes = "1.10.1"
-ed25519-dalek = "2.1.1"
+ed25519-dalek = "3.0.0"
 clap = { version = "4.5.35", features = ["derive", "env"] }
 futures-util = "0.3.31"
 getrandom = "0.3.2"
@@ -36,7 +36,7 @@ rustls = "0.23.46"
 rustls-pemfile = "2.2.0"
 semver = "1.0.28"
 serde = { version = "1.0.219", features = ["derive"] }
-serde_json = "1.0.140"
+serde_json = "1.0.157"
 thiserror = "2.0.12"
 tokio = { version = "1.53.3", features = ["macros", "net", "rt-multi-thread", "signal", "time", "io-util", "fs", "sync"] }
 tokio-rustls = "0.26.2"
@@ -58,6 +58,6 @@ pedantic = "warn"
 
 [patch.crates-io]
 # Accept valid short ECDSA mpint scalars through the reviewed protocol dependency.
-ssh-key = { git = "https://github.com/scoplen/proto.git", rev = "e45c48b022ea8f149b06275edef306bcaa35cfbf" }
+ssh-key = { git = "https://github.com/scoplen/proto.git", rev = "d2efc5f94ae3b0700202400a1a1f2e5cba7b8145" }
 # Keep SQLx 0.8.6's driver unchanged while using the patched bundled SQLite.
 sqlx-sqlite = { path = "vendor/sqlx-sqlite-0.8.6" }

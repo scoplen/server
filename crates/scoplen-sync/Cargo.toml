@@ -9,8 +9,8 @@ description = "Scoplen encrypted synchronization service."
 [dependencies]
 async-trait = "0.1.92"
 axum.workspace = true
-scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "e45c48b022ea8f149b06275edef306bcaa35cfbf" }
-scoplen-model = { git = "https://github.com/scoplen/proto.git", rev = "e45c48b022ea8f149b06275edef306bcaa35cfbf" }
+scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "d2efc5f94ae3b0700202400a1a1f2e5cba7b8145" }
+scoplen-model = { git = "https://github.com/scoplen/proto.git", rev = "d2efc5f94ae3b0700202400a1a1f2e5cba7b8145" }
 scoplen-store = { path = "../scoplen-store" }
 semver.workspace = true
 tokio.workspace = true
