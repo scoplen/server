@@ -103,7 +103,7 @@ enum Command {
         #[arg(long)]
         with_team: bool,
         /// Retain Device credentials in memory across one controller-owned service restart.
-        #[arg(long, requires = "with_team")]
+        #[arg(long)]
         across_restart: bool,
     },
     /// Once only: retain independent Devices across a live archive and restored restart.
@@ -219,6 +219,11 @@ async fn run(command: Command) -> Result<()> {
         Command::VerifyAccount { directory, with_team, across_restart } => {
             let directory = canonical_fixture_directory(&directory)?;
             let config = fixture_config(&directory)?;
+            if across_restart && !with_team && config.organizations.allow_creation {
+                return Err(
+                    "Personal-only restart verification requires team creation to be disabled",
+                );
+            }
             let origin = config.public_origin().map_err(|_| "prepared origin is invalid")?;
             let https = Https::new(&directory, config.server.listen_port, origin)?;
             write_private(
@@ -237,10 +242,15 @@ async fn run(command: Command) -> Result<()> {
                     "{\"team_creation_personal_sync_verified\":true,\"team_settings_personal_sync_verified\":true,\"team_account_isolation_verified\":true}",
                 )?;
             }
-            if across_restart {
+            if across_restart && with_team {
                 write_private(
                     &directory.join("team-restart-acceptance.json"),
                     "{\"team_membership_restart_verified\":true,\"team_settings_restart_verified\":true,\"team_account_isolation_restart_verified\":true}",
+                )?;
+            } else if across_restart {
+                write_private(
+                    &directory.join("personal-restart-acceptance.json"),
+                    "{\"personal_restart_existing_host_verified\":true,\"personal_restart_cross_device_write_verified\":true,\"personal_restart_team_creation_denied\":true}",
                 )?;
             }
             println!("public Account password and encrypted sync check passed");
@@ -1216,10 +1226,10 @@ mod tests {
     }
 
     #[test]
-    fn restart_acceptance_requires_team_verification() {
+    fn restart_acceptance_supports_personal_only_and_team_modes() {
         assert!(
             Cli::try_parse_from(["consumer", "verify-account", "unused", "--across-restart"])
-                .is_err()
+                .is_ok()
         );
         assert!(
             Cli::try_parse_from([
@@ -1231,6 +1241,37 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn personal_restart_refuses_enabled_team_creation_and_stale_signals() {
+        let scratch = Scratch::new();
+        prepare(&scratch.0, None, None).expect("prepare");
+        let command = || Command::VerifyAccount {
+            directory: scratch.0.clone(),
+            with_team: false,
+            across_restart: true,
+        };
+        let config = scratch.0.join("server.toml");
+        let original = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{original}\n[organizations]\nallow_creation = true\n"))
+            .unwrap();
+        assert_eq!(
+            run(command()).await.unwrap_err(),
+            "Personal-only restart verification requires team creation to be disabled"
+        );
+        assert!(!scratch.0.join("account-check.started").exists());
+        fs::write(&config, original).unwrap();
+        write_private(&scratch.0.join("personal-restart.resume"), "resume").unwrap();
+        assert_eq!(run(command()).await.unwrap_err(), "restart checkpoint file already exists");
+        assert!(scratch.0.join("account-check.started").is_file());
+        for name in [
+            "personal-restart.ready",
+            "account-acceptance.json",
+            "personal-restart-acceptance.json",
+        ] {
+            assert!(!scratch.0.join(name).exists());
+        }
     }
 
     #[test]

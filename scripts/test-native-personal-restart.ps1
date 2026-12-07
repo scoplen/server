@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ServerBinary,
-    [Parameter(Mandatory)][string]$FixtureBinary
+    [Parameter(Mandatory)][string]$FixtureBinary,
+    [switch]$PersonalOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,7 +60,13 @@ try {
     $match = [regex]::Match($configText, '(?m)^listen_port = ([0-9]+)$')
     if (-not $match.Success) { throw 'The fixture does not declare a loopback port.' }
     $port = [int]$match.Groups[1].Value
-    [IO.File]::AppendAllText($config, "`n[organizations]`nallow_creation = true`n")
+    $accountArguments = @('verify-account', ('"{0}"' -f $fixture), '--across-restart')
+    $checkpoint = 'personal-restart'
+    if (-not $PersonalOnly) {
+        [IO.File]::AppendAllText($config, "`n[organizations]`nallow_creation = true`n")
+        $accountArguments += '--with-team'
+        $checkpoint = 'team-restart'
+    }
 
     $serverProcess = Start-OwnedServer 'before'
     Wait-OwnedServer $serverProcess $port
@@ -67,10 +74,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Public Operator bootstrap failed.' }
 
     $checkProcess = Start-Process -FilePath $helperPath -WindowStyle Hidden -PassThru `
-        -ArgumentList @('verify-account', ('"{0}"' -f $fixture), '--with-team', '--across-restart') `
+        -ArgumentList $accountArguments `
         -RedirectStandardOutput (Join-Path $fixture 'consumer.log') `
         -RedirectStandardError (Join-Path $fixture 'consumer-error.log')
-    $ready = Join-Path $fixture 'team-restart.ready'
+    $ready = Join-Path $fixture "$checkpoint.ready"
     $deadline = [DateTime]::UtcNow.AddSeconds(120)
     while (-not (Test-Path -LiteralPath $ready) -or (Get-Content -Raw -LiteralPath $ready) -ne "ready`n") {
         if ($checkProcess.HasExited -or [DateTime]::UtcNow -ge $deadline) {
@@ -83,19 +90,29 @@ try {
     $serverProcess = Start-OwnedServer 'after'
     Wait-OwnedServer $serverProcess $port
     $after = $serverProcess.Id
-    [IO.File]::WriteAllText((Join-Path $fixture 'team-restart.resume'), "resume`n")
+    $resumeSignal = Join-Path $fixture "$checkpoint.resume"
+    $pendingSignal = "$resumeSignal.pending"
+    [IO.File]::WriteAllText($pendingSignal, "resume`n")
+    [IO.File]::Move($pendingSignal, $resumeSignal)
     if (-not $checkProcess.WaitForExit(120000) -or $checkProcess.ExitCode -ne 0) {
         throw 'The public Account check did not complete after restart.'
     }
 
-    & $helperPath verify-audit $fixture *> (Join-Path $fixture 'membership.log')
-    if ($LASTEXITCODE -ne 0) { throw 'The public team membership check failed. See private diagnostics.' }
-
     $receipts = @{
         'account-acceptance.json' = @('account_password_sync_verified', 'account_credential_sync_verified', 'account_credential_isolation_verified')
-        'team-acceptance.json' = @('team_creation_personal_sync_verified', 'team_settings_personal_sync_verified', 'team_account_isolation_verified')
-        'team-restart-acceptance.json' = @('team_membership_restart_verified', 'team_settings_restart_verified', 'team_account_isolation_restart_verified')
-        'audit-acceptance.json' = @('audit_device_browser_https_verified', 'audit_current_authority_verified', 'audit_filter_pagination_verified', 'audit_unsigned_ranges_verified')
+    }
+    if ($PersonalOnly) {
+        $receipts['personal-restart-acceptance.json'] = @(
+            'personal_restart_existing_host_verified',
+            'personal_restart_cross_device_write_verified',
+            'personal_restart_team_creation_denied'
+        )
+    } else {
+        & $helperPath verify-audit $fixture *> (Join-Path $fixture 'membership.log')
+        if ($LASTEXITCODE -ne 0) { throw 'The public team membership check failed. See private diagnostics.' }
+        $receipts['team-acceptance.json'] = @('team_creation_personal_sync_verified', 'team_settings_personal_sync_verified', 'team_account_isolation_verified')
+        $receipts['team-restart-acceptance.json'] = @('team_membership_restart_verified', 'team_settings_restart_verified', 'team_account_isolation_restart_verified')
+        $receipts['audit-acceptance.json'] = @('audit_device_browser_https_verified', 'audit_current_authority_verified', 'audit_filter_pagination_verified', 'audit_unsigned_ranges_verified')
     }
     foreach ($name in $receipts.Keys) {
         $receipt = Get-Content -Raw -LiteralPath (Join-Path $fixture $name) | ConvertFrom-Json -AsHashtable
@@ -104,8 +121,12 @@ try {
             if ($receipt[$field] -isnot [bool] -or -not $receipt[$field]) { throw "Unverified field in $name." }
         }
     }
-    Write-Output "Isolated native Personal sync and team restart checks passed ($before -> $after)."
-    Write-Output 'Public team invitation, acceptance, authorized reads, and membership withdrawal checks passed.'
+    if ($PersonalOnly) {
+        Write-Output "Isolated Personal-only restart passed ($before -> $after). Existing encrypted data, cross-Device writes and team creation denial were verified."
+    } else {
+        Write-Output "Isolated native Personal sync and team restart checks passed ($before -> $after)."
+        Write-Output 'Public team invitation, acceptance, authorized reads, and membership withdrawal checks passed.'
+    }
     $complete = $true
 } finally {
     try {
