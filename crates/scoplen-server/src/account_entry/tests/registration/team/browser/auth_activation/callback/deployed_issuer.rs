@@ -678,3 +678,101 @@ async fn postgres_deployed_issuer_native_boundary() {
     f.close().await;
     crate::account_entry::tests::postgres_cleanup(admin, schema).await;
 }
+
+#[cfg(feature = "postgres-integration")]
+#[tokio::test]
+#[ignore = "requires a disposable independently deployed HTTPS issuer and registered confidential application"]
+async fn postgres_deployed_issuer_recovers_unconfirmed_activation() {
+    use super::confirm_recovery::{assert_unconfirmed, lose_commit_ack_at_write};
+    use crate::test_lost_commit::LostCommitProxy;
+
+    let fixture = IssuerFixture::load();
+    let issuer = &fixture.replacement;
+    let (store, admin, schema, mut database) =
+        crate::account_entry::tests::postgres_fixture().await;
+    let application = format!("deployed_activation_{}", Uuid::new_v4().simple());
+    database.query_pairs_mut().append_pair("application_name", &application);
+    let proxy = LostCommitProxy::start(database.as_str()).await;
+    let proxied = scoplen_store::PostgresStore::connect(&proxy.database_url).await.unwrap();
+    let f = Fixture::start(AuthBackend::Postgres(Arc::new(proxied)), directory()).await;
+    let tls = TlsFixture::start_with_enterprise_identity(
+        &f,
+        EnterpriseIdentitySettings { trusted_issuers: vec![issuer.trust()] },
+    )
+    .await;
+    let owner = actor(&f, "deployed-issuer-unconfirmed").await;
+    let org = create_team(&f, &owner).await.id;
+    let native = create_team(&f, &owner).await.id;
+    let original = login(&f, &owner.registration).await;
+    let other = login(&f, &owner.registration).await;
+    let draft = save_draft(&tls, &original, org, &issuer.issuer).await;
+    let target = issuer.target();
+    let (start, cookie) = start_deployed_activation(
+        &tls,
+        &original,
+        &draft,
+        &target,
+        &issuer.client_secret,
+        ExpectedRevision::Empty,
+    )
+    .await;
+    verify_callback(&tls, issuer, &issuer.postgres.owner, &start.authorization_url, &cookie).await;
+
+    let condition = ("If-None-Match", "*");
+    let key = Uuid::now_v7().to_string();
+    let audit = f.count("SELECT count(*) FROM audit_events").await;
+    let unconfirmed = lose_commit_ack_at_write(
+        store.pool(),
+        &application,
+        &proxy,
+        "LOCK TABLE organization_auth_connection_receipts IN SHARE MODE",
+        "INSERT INTO organization_auth_connection_receipts ",
+        confirm(&tls, &original, &start.attempt, condition, &key),
+    )
+    .await;
+    assert_unconfirmed(&unconfirmed, &issuer.issuer, &issuer.client_secret);
+    let root = format!("/api/v1/orgs/{org}/auth-connection");
+    let committed = send(&tls, &other, "GET", &root, &[], &[]).await;
+    let active = connection(&committed, org, ConnectionStatus::Active);
+    assert_eq!(active.target, target);
+    assert_eq!(f.count("SELECT count(*) FROM audit_events").await, audit + 1);
+
+    let outage = fixture.interrupt_issuer().await;
+    let suspended = send(
+        &tls,
+        &other,
+        "POST",
+        &format!("{root}/suspend"),
+        &[
+            ("Origin", ORIGIN),
+            ("If-Match", &active.etag()),
+            ("Idempotency-Key", &Uuid::now_v7().to_string()),
+        ],
+        &[],
+    )
+    .await;
+    let suspended = connection(&suspended, org, ConnectionStatus::Suspended);
+    confirm(&tls, &other, &start.attempt, condition, &key).await.problem(
+        409,
+        "organization.conflict",
+        false,
+    );
+    let recovered = confirm(&tls, &original, &start.attempt, condition, &key).await;
+    assert_eq!(connection(&recovered, org, ConnectionStatus::Active), active);
+    assert_eq!(recovered.body, committed.body);
+    let current = send(&tls, &original, "GET", &root, &[], &[]).await;
+    assert_eq!(connection(&current, org, ConnectionStatus::Suspended), suspended);
+    assert_eq!(f.count("SELECT count(*) FROM organization_auth_connection_receipts").await, 2);
+    assert_eq!(f.count("SELECT count(*) FROM audit_events").await, audit + 2);
+    let fresh = login(&f, &owner.registration).await;
+    assert_native_identity_boundary(&tls, &owner, &fresh, org, native).await;
+    issuer.wait_for_issuer(false).await;
+    drop(outage);
+    issuer.wait_for_issuer(true).await;
+
+    drop(tls);
+    f.close().await;
+    store.pool().close().await;
+    drop(proxy);
+    crate::account_entry::tests::postgres_cleanup(admin, schema).await;
+}
