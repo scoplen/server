@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$ServerBinary,
     [Parameter(Mandatory)][string]$FixtureBinary,
-    [string]$ClientCoreBinary
+    [string]$ClientCoreBinary,
+    [switch]$VerifyPostgresTls
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -21,6 +22,7 @@ $containerId = $null
 $server = $null
 $consumer = $null
 $passed = $false
+$serverDatabaseUrl = $null
 $ctx = @('--context', 'desktop-linux')
 if ((docker.exe context inspect desktop-linux --format '{{.Endpoints.docker.Host}}') -ne 'npipe:////./pipe/dockerDesktopLinuxEngine') {
     throw 'Local Docker Desktop is required.'
@@ -73,10 +75,48 @@ function Wait-Http([string]$path, [string]$status) {
     }
     throw "Unexpected status for $path. Expected $status."
 }
-function Start-OwnedServer([string]$logName) {
-    Start-Process -FilePath $serverBinary -ArgumentList @('--config', ('"{0}"' -f $config)) `
-        -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $parent "$logName.log") `
-        -RedirectStandardError (Join-Path $parent "$logName-error.log")
+function Start-OwnedServer([string]$logName, [string]$databaseUrl = $serverDatabaseUrl) {
+    $savedUrl = [Environment]::GetEnvironmentVariable('SPL_STORAGE_DATABASE_URL', 'Process')
+    try {
+        if ($databaseUrl) {
+            [Environment]::SetEnvironmentVariable('SPL_STORAGE_DATABASE_URL', $databaseUrl, 'Process')
+        }
+        Start-Process -FilePath $serverBinary -ArgumentList @('--config', ('"{0}"' -f $config)) `
+            -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $parent "$logName.log") `
+            -RedirectStandardError (Join-Path $parent "$logName-error.log")
+    } finally {
+        if ($databaseUrl) {
+            if ($null -eq $savedUrl) {
+                Remove-Item Env:SPL_STORAGE_DATABASE_URL -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable('SPL_STORAGE_DATABASE_URL', $savedUrl, 'Process')
+            }
+        }
+    }
+}
+function New-VerifiedPostgresUrl([string]$name, [string]$trustRoot) {
+    'postgres://{0}:{1}@{2}:{3}/{4}?sslmode=verify-full&sslrootcert={5}' -f
+        $user,$password,$name,$pgPort,$db,[Uri]::EscapeDataString($trustRoot)
+}
+function Assert-PostgresStartupRejected([string]$check, [string]$databaseUrl, [string]$expectedError) {
+    $process = Start-OwnedServer $check $databaseUrl
+    try {
+        if (-not $process.WaitForExit(45000) -or $process.ExitCode -eq 0 -or
+            -not (Select-String -LiteralPath (Join-Path $parent "$check-error.log") -Pattern $expectedError -Quiet)) {
+            throw "Unexpected Scoplen startup result for $check. See the private diagnostics."
+        }
+    } finally { Stop-OwnedProcess $process }
+}
+function Confirm-PostgresTls {
+    $sql = @'
+SELECT COUNT(*) > 0 AND bool_and(s.ssl)
+FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid)
+WHERE a.datname = current_database() AND a.usename = current_user AND a.client_addr IS NOT NULL;
+'@
+    $encrypted = docker.exe @ctx exec $containerId psql -XwAt -U $user -d $db -c $sql
+    if ($LASTEXITCODE -ne 0 -or $encrypted -cne 't') {
+        throw 'Expected all live Scoplen PostgreSQL connections to use TLS.'
+    }
 }
 function Confirm-PersonalTls {
     $chain = [Security.Cryptography.X509Certificates.X509ChainPolicy]::new()
@@ -193,16 +233,34 @@ try {
     $pgPort = Get-LoopbackPort
     $conn = @{ database_url = 'postgres://{0}:{1}@127.0.0.1:{2}/{3}' -f $user,$password,$pgPort,$db }
     [IO.File]::WriteAllText($pgConfig,($conn | ConvertTo-Json -Compress))
+    $pgTlsFixture = Join-Path $parent 'postgres-tls'
+    if ($VerifyPostgresTls) {
+        & $driver prepare $pgTlsFixture *> (Join-Path $parent 'postgres-tls-prepare.log')
+        Check-Exit 'PostgreSQL fixture certificate preparation'
+        # The helper generates an independent CA and a leaf with only the localhost DNS SAN.
+        $startPostgres = 'set -eu; chown postgres:postgres /tmp/scoplen-pg.pem /tmp/scoplen-pg-key.pem; chmod 0644 /tmp/scoplen-pg.pem; chmod 0600 /tmp/scoplen-pg-key.pem; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/scoplen-pg.pem -c ssl_key_file=/tmp/scoplen-pg-key.pem'
+    }
     $env:POSTGRES_PASSWORD = $password
     try {
         $create = @('create','--pull=never','--name',"scoplen-pg-recovery-$nonce",'--label',"$label=$nonce",
             '--publish',"127.0.0.1:$($pgPort):5432",'--env',"POSTGRES_DB=$db",'--env',"POSTGRES_USER=$user",
-            '--env','POSTGRES_PASSWORD',$image)
+            '--env','POSTGRES_PASSWORD')
+        if ($VerifyPostgresTls) {
+            $create += @('--entrypoint','/bin/sh',$image,'-ec',$startPostgres)
+        } else {
+            $create += $image
+        }
         $containerId = docker.exe @ctx @create
         Check-Exit 'PostgreSQL creation'
     } finally { Remove-Item Env:POSTGRES_PASSWORD }
     $identity = docker.exe @ctx inspect --format '{{index .Config.Labels "com.scoplen.pg-recovery"}} {{.Image}}' $containerId
     if ($LASTEXITCODE -ne 0 -or $identity -cne "$nonce $imageId") { throw 'Unexpected container identity.' }
+    if ($VerifyPostgresTls) {
+        docker.exe @ctx cp (Join-Path $pgTlsFixture 'localhost.pem') "${containerId}:/tmp/scoplen-pg.pem"
+        Check-Exit 'Install disposable PostgreSQL certificate'
+        docker.exe @ctx cp (Join-Path $pgTlsFixture 'localhost-key.pem') "${containerId}:/tmp/scoplen-pg-key.pem"
+        Check-Exit 'Install disposable PostgreSQL key'
+    }
     docker.exe @ctx start $containerId | Out-Null
     Check-Exit 'PostgreSQL start'
     Wait-Database
@@ -210,10 +268,25 @@ try {
     & $driver prepare $fixture --postgres-config $pgConfig --port $apiPort *> (Join-Path $parent 'prepare.log')
     Check-Exit 'Public fixture prepare'
     if (-not $client) { [IO.File]::AppendAllText($config,"`n[organizations]`nallow_creation = true`n") }
+    if ($VerifyPostgresTls) {
+        # Keep the fixture admission descriptor on its original loopback-only URL.
+        # The Scoplen process reads the verified URL through the storage configuration override.
+        $pgCa = Join-Path $pgTlsFixture 'ca.pem'
+        $serverDatabaseUrl = New-VerifiedPostgresUrl 'localhost' $pgCa
+        Assert-PostgresStartupRejected 'postgres-wrong-hostname' (New-VerifiedPostgresUrl '127.0.0.1' $pgCa) `
+            'certificate not valid for name|NotValidForName'
+        # The independent CAs have the same subject, so the wrong public key can fail signature verification.
+        Assert-PostgresStartupRejected 'postgres-wrong-ca' (New-VerifiedPostgresUrl 'localhost' $ca) `
+            'invalid peer certificate: (BadSignature|UnknownIssuer)'
+    }
     $serverLog = Join-Path $parent 'server.log'
     $server = Start-OwnedServer 'server'
     $serverPid = $server.Id
     if ((Wait-Http '/readyz' '200') -cne 'ready200') { throw 'Unexpected ready body.' }
+    if ($VerifyPostgresTls) {
+        Confirm-PostgresTls
+        Write-Output 'Verified the Scoplen PostgreSQL TLS connection and rejected an incorrect hostname and CA.'
+    }
     & $driver bootstrap $fixture --server-log $serverLog *> (Join-Path $parent 'bootstrap.log')
     Check-Exit 'Public bootstrap'
     if ($client) {
@@ -230,6 +303,7 @@ try {
         Wait-ClientGate 'restart.ready' 35
         $server = Start-OwnedServer 'server-restarted'
         if ((Wait-Http '/readyz' '200') -cne 'ready200') { throw 'Restarted Server did not become ready.' }
+        if ($VerifyPostgresTls) { Confirm-PostgresTls }
         Confirm-PersonalTls
         if (-not $consumer.WaitForExit(90000) -or $consumer.ExitCode -ne 0) {
             throw 'Personal Host reconnect check failed. See private diagnostics.'
@@ -270,6 +344,7 @@ try {
     if ((Wait-Http '/readyz' '200') -cne 'ready200' -or $server.HasExited -or $server.Id -ne $serverPid) {
         throw 'Original server did not regain readiness.'
     }
+    if ($VerifyPostgresTls) { Confirm-PostgresTls }
     Write-RecoverySignal 'resume'
     if (-not $consumer.WaitForExit(60000) -or $consumer.ExitCode -ne 0) { throw 'Public recovery verifier failed.' }
     Write-Output "Scoplen PID $serverPid remained active. Readiness 200 -> 503 -> 200."

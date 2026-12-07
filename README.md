@@ -1523,7 +1523,10 @@ must exit its process after this error before attempting an offline operation. A
 obtained outside the server's admission path does not participate in this lease protocol.
 API, edge, and worker roles may instead use
 PostgreSQL by setting `storage.backend = "postgres"` and `storage.database_url` (or
-`SPL_STORAGE_DATABASE_URL`). Object storage is initialized alongside the database for
+`SPL_STORAGE_DATABASE_URL`). Use `sslmode=verify-full` to verify the database server's certificate
+and hostname. Set `sslrootcert` to the PEM CA file for a private database CA. The URL hostname
+must match the database server certificate. Local plaintext PostgreSQL remains supported.
+Object storage is initialized alongside the database for
 database-backed roles. The default `storage.object.backend = "filesystem"` stores below
 `server.data_dir/objects`; an S3-compatible backend can be selected with the nested S3 settings
 in `spl-server.example.toml` or their `SPL_STORAGE_OBJECT_*` environment overrides. `/readyz`

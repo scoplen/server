@@ -23,7 +23,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 object_store.workspace = true
 sha2.workspace = true
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "macros"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "macros", "tls-rustls-aws-lc-rs"] }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 zeroize.workspace = true

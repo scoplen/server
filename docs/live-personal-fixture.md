@@ -226,6 +226,13 @@ The controller restarts PostgreSQL on the same data volume. Once readiness
 returns 200, the original Devices refresh their sessions and verify their
 encrypted Hosts, own team settings, and cross-team isolation.
 
+Add `-VerifyPostgresTls` to run the same procedure with PostgreSQL TLS. The
+controller generates a separate database CA and a certificate for `localhost`.
+It sets the server's storage URL to `sslmode=verify-full` with that CA file.
+It checks that startup rejects an incorrect hostname and an unrelated CA, then
+verifies Scoplen's encrypted database connections before and after recovery.
+The default procedure uses the local PostgreSQL plaintext path.
+
 The controller stops the owned processes and removes its PostgreSQL container,
 volume, and private input. On failure it leaves the native fixture and logs in
 the printed private directory. Prepare a fresh fixture for a subsequent run.
