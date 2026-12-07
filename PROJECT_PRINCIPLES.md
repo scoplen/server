@@ -2,12 +2,15 @@
 
 Scoplen is a Plystra project. This record applies the shared adoption record in
 [`../scoplen-docs/PROJECT_PRINCIPLES.md`](../scoplen-docs/PROJECT_PRINCIPLES.md) to the
-self-hosted server, host agent, administration CLI, and web console.
+self-hosted server, host agent, administration CLI, and native Console delivery path.
 
 ## Current boundary
 
-- The server owns durable service behavior, role supervision, operator configuration, and the
-  web console. It does not own client source or shared wire contracts.
+- Server owns durable service behavior, role supervision, operator configuration and
+  same-origin delivery of Console assets. The bundled source currently used by CI, containers
+  and offline recovery lives in `web/console`. The independent frontend belongs to
+  `scoplen/console`. Public wire contracts live in Proto.
+  [Repository boundary](https://github.com/plystra/scoplen-docs/blob/main/02-workspace-and-repositories.md)
 - Native Accounts, invitations, team authorization and encrypted sharing operate independently.
   The optional enterprise integration consumes the selected identity provider's public
   interface. Upstream identity connections and directory provisioning belong to Plystra Auth.
@@ -34,8 +37,9 @@ self-hosted server, host agent, administration CLI, and web console.
   request-to-SSH acceptance remain separate.
   D-148 changes shared SSH composition; this workspace does not
   consume `scoplen-ssh`, so the pin upgrade establishes no server SSH reconnect behavior.
-- The vendor does not receive deployment data. Operators control the server's data directory,
-  keys, logs, backups, and retention.
+- In self-hosted deployments, operators control the server's data directory, keys, logs,
+  backups and retention. D-176 establishes a separate disclosure and operating boundary
+  for the optional Plystra-run hosting service.
 - `splctl doctor` validates configuration and checks trusted public HTTPS health/readiness
   without opening storage or changing deployment state. Full diagnostics and console parity
   remain open roadmap work.
@@ -246,8 +250,8 @@ self-hosted server, host agent, administration CLI, and web console.
   and signed encrypted Host synchronization in both directions, without SQL identity seeds.
   Offline encrypted SQLite/local-filesystem backup uses the public CLI and fresh-volume
   restoration with original keys and public Account/Device state across a persistent restart.
-  Complete deployment, scheduled and remote backups, physical Passkey interoperability and
-  release artifacts still require their own validated gates.
+  Worker supports daily local SQLite archives. Full scheduled restore and failure acceptance,
+  remote archives, physical passkey interoperability and release artifacts have their own gates.
 
 ## Review
 

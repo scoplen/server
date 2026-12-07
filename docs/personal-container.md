@@ -1,7 +1,8 @@
 # Personal container deployment
 
 This source-built entry runs the existing single-node `all` profile with SQLite, local object
-storage, and the Personal console in one container. The console is built in the image and its
+storage, and the native Console in one container. The Dockerfile builds `server/web/console`
+and puts its output in `/app/console`. The same image is used for offline delivery. Its
 bounded asset manifest is checked by the production server on startup. The runtime is
 distroless and runs as UID/GID `65532:65532`, with a read-only root filesystem and a writable
 private data volume. No image is published by these commands.
@@ -10,7 +11,9 @@ For a new single-node PostgreSQL deployment, use the
 [PostgreSQL Compose override](postgres-container.md) with this same server image and TLS setup.
 
 Maturity remains Exploration. The first [offline encrypted SQLite archive](operations.md) uses
-the bundled `splctl` to create, verify and restore a complete local deployment. Scheduled backups,
+the bundled `splctl` to create, verify and restore a complete local deployment. Worker supports
+[disabled-by-default daily local SQLite archives](operations.md#schedule-daily-local-archives).
+Full scheduled restore and failure acceptance,
 PostgreSQL/S3 archives, complete deployment/release gates, signed images, SBOM/provenance,
 Helm and MinIO examples, and physical Passkey interoperability remain separate roadmap work.
 `all` retains the existing role semantics; the CA and gateway roles do
@@ -81,8 +84,9 @@ curl --fail --show-error https://sync.example.com:8443/readyz
 Use the configured host/port. For a private certificate authority, supply its trusted PEM with
 `--cacert`; certificate hostname verification must remain enabled. Readiness checks the actual
 database and object store. The distroless image has no shell or curl; configuration validation
-is not a replacement for these readiness requests. The console at `/` and `/setup` must also
-load successfully. Missing/invalid console assets return 503 independently of `/readyz`.
+is not a replacement for these readiness requests. The native Console's Account entry
+at `/` and Operator entries at `/setup` and `/operator` must also load. Missing or invalid
+console assets return 503 independently of `/readyz`.
 
 The image also carries the read-only diagnostic command:
 
@@ -124,8 +128,9 @@ not attach them to an issue or paste them into a shared terminal.
 4. Use **Sign out** when finished. Confirmed server sign out revokes this browser session;
    **Lock this tab** only discards local credentials.
 
-Account registration and new Device admission are not available through this console. Existing
-Device credentials continue to authenticate and sync.
+Use `/operator` for later Operator sessions. The native Account browser entry is `/`.
+Account registration and new Device admission use the native client. Existing Device
+credentials continue to authenticate and sync.
 
 Cancellation can start a fresh ceremony. An uncertain registration result requires attempting
 fresh login with the saved Passkey; do not automatically register again. An uncertain sign-out

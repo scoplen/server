@@ -2,7 +2,7 @@
 
 This source-built single-node entry layers PostgreSQL over the existing
 [Personal Compose deployment](personal-container.md). It uses the same non-root server image,
-bundled Operator console, direct HTTPS listener, local key management and filesystem objects.
+bundled native Console, direct HTTPS listener, local key management and filesystem objects.
 PostgreSQL has its own persistent volume and no published host port. The server starts after
 the database healthcheck succeeds and applies its normal PostgreSQL migrations.
 
@@ -56,7 +56,8 @@ curl --fail --show-error https://sync.example.com:8443/readyz
 
 For a private CA, add `--cacert <trusted-ca.pem>`. `/readyz` checks the actual database and
 object store; the PostgreSQL startup healthcheck alone does not establish API readiness.
-The console at `/` and `/setup` must also load. Use the same first Operator setup, fresh
+Verify the native Account entry at `/` and the Operator entries at `/setup` and `/operator`.
+Use the same first Operator setup, fresh
 Passkey sign-in and explicit sign-out procedure as the Personal entry. To read the private
 one-time setup link:
 

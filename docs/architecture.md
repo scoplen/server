@@ -82,16 +82,22 @@ No business operation is retried or detached, and unknown refresh commit recover
 For a private diagnostic run, `RUST_LOG=info,scoplen_server::device_auth=debug` includes
 admission receipt; storage warnings are already visible at the default info level.
 
-The API role loads the React Operator console from `console.assets_dir`, defaulting to
+The API role loads the native Account and Operator Console from `console.assets_dir`, defaulting to
 `web/console/dist` relative to the working directory, with `SPL_CONSOLE_ASSETS_DIR` as an override.
+Server CI, the Dockerfile and the offline Personal image build and package this in-tree
+frontend. A build from the independent `scoplen/console` repository can be selected through
+the same asset directory. The Server owns the public API and validation and serves both
+bundles on its deployment origin. [Console delivery contract](https://github.com/plystra/scoplen-docs/blob/main/12-server-architecture.md#7-web-console)
 The production build records explicit paths, byte lengths and SHA-256 hashes. Startup reads only
 bounded manifest files inside the canonical directory, validates all bytes, and holds them in
-memory. Fixed entry paths `/` and `/setup` and listed `/assets/*` files have a strict same-origin
+memory. Fixed entry paths `/`, `/join-team`, `/operator` and `/setup` and listed `/assets/*` files have a strict same-origin
 CSP, Trusted Types, no-store, no-referrer and nosniff headers. There is no arbitrary filesystem
 fallback. A missing or invalid build disables only the console with an actionable 503; the
 API and readiness checks continue independently. Edge-only listeners have no console routes.
 
-The entry flow uses public generated OpenAPI types for setup, fresh passkey login, browser
+The entry flow uses public generated OpenAPI types. At `/` or `/join-team`, the native Account
+signs in with its password and team requests use current membership and Cedar authorization.
+The Operator flow uses public types for setup, fresh passkey login, browser
 refresh before initial sign out and current-family logout. It scrubs the setup fragment before making requests,
 keeps its non-extractable proof key and access token in memory, and never resumes an old cookie
 after reload with a newly generated key. Web Locks serialize refresh. Unknown business outcomes
