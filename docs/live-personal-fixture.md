@@ -152,6 +152,86 @@ connection URL and must never be printed, committed or uploaded. After stopping 
 server and all consumers, the caller removes only their disposable database and private inputs.
 The helper never carries database administrator privileges or drops data.
 
+## Native Personal and team restart on Windows
+
+Build `spl-server` and `personal_live_bootstrap` from the same checkout using
+the commands above. From that checkout, pass their actual paths to the
+PowerShell controller.
+
+```powershell
+pwsh -File scripts/test-native-personal-restart.ps1 `
+  -ServerBinary target/debug/spl-server.exe `
+  -FixtureBinary target/debug/examples/personal_live_bootstrap.exe
+```
+
+The controller creates a private, fresh SQLite deployment under the current
+Windows account, bootstraps the Operator over verified loopback HTTPS, and by default runs
+`verify-account --with-team --across-restart`. Two independent native password
+Accounts and their approved Devices exchange encrypted Personal data. The
+fixture enables native team creation and checks team settings and tenant
+isolation before and after an actual server process restart. The controller
+then runs `verify-audit` against the restarted instance. It uses native
+Accounts to create and accept a named team invitation, checks access against
+the current role and policy, and checks denial after suspension and removal.
+The controller checks four verifier receipts before reporting success.
+
+Add `-PersonalOnly` to verify encrypted sync after restart on an instance with team
+creation disabled. The same controller performs the process restart and verifies
+the Personal-only and account receipts. This mode also checks that an authenticated
+team creation is refused both before and after the restart.
+
+Successful runs stop both processes and remove their private fixture. Failed
+runs stop the owned processes and leave the private diagnostics at the printed
+path. Prepare a new fixture for a subsequent attempt. This run covers the local
+native HTTPS protocol, SQLite persistence and process recovery. Desktop UI,
+Cloud resource provisioning and external deployment have separate acceptance.
+
+For PostgreSQL, use the same controller sequence with
+`prepare <new-fixture-directory> --postgres-config <private-json-file>`.
+Provision a fresh loopback database as described above. The local run reused
+the PostgreSQL 17.11 image pinned in `deploy/compose.postgres.yaml` and used
+local object storage. Keep PostgreSQL running while restarting only
+`spl-server`. Once the restarted listener is ready, write the exact line
+`resume` followed by a line feed to the fixture's `team-restart.resume` file.
+Run `verify-audit`
+after `verify-account --with-team --across-restart` exits successfully.
+Check the same four acceptance receipts, with thirteen true fields in total.
+This sequence passed on Windows at
+`server@ad3f31c674803a8ca162d270a24bcb733b2c896d`.
+
+## PostgreSQL interruption and recovery on Windows
+
+Use PowerShell 7 on Windows, local Docker Desktop with the Linux engine, and the
+PostgreSQL image already cached at the digest in `deploy/compose.postgres.yaml`.
+Build both binaries from this checkout using the commands above. Pass their
+actual paths to the controller.
+
+```powershell
+pwsh -File scripts/test-native-postgres-recovery.ps1 `
+  -ServerBinary target/debug/spl-server.exe `
+  -FixtureBinary target/debug/examples/personal_live_bootstrap.exe
+```
+
+The controller creates a loopback-only PostgreSQL container with an owned data
+volume and random credentials. It starts the native Windows service and
+bootstraps the Operator over HTTPS using the fixture CA. The public
+`verify-postgres-recovery` consumer registers two Accounts, admits their
+Devices, exchanges encrypted Hosts, and creates both native teams.
+
+The controller stops PostgreSQL while keeping the Scoplen process running.
+Liveness stays at 200 and readiness returns 503. Signed reads of the Personal
+vault and team return HTTP 503 with `sync.storage_unavailable` or
+`organization.storage_unavailable`, `changed: false`, and `retryable: true`.
+The controller restarts PostgreSQL on the same data volume. Once readiness
+returns 200, the original Devices refresh their sessions and verify their
+encrypted Hosts, own team settings, and cross-team isolation.
+
+The controller stops the owned processes and removes its PostgreSQL container,
+volume, and private input. On failure it leaves the native fixture and logs in
+the printed private directory. Prepare a fresh fixture for a subsequent run.
+This procedure covers a local database outage with filesystem object storage.
+Cloud management outages, Linux Compose with PostgreSQL, and S3 have separate checks.
+
 ## Browser Account preparation
 
 Before starting the prepared server, place the production console's built assets in the
@@ -875,9 +955,26 @@ original Device verifies and decrypts the replacement with exact value equality.
 also verify that the existing Host is unchanged. The other Account's genuine token-bound DPoP
 requests to the Credential's vault snapshot and object-version routes must return
 `404 sync.object_not_found`, unchanged and nonretryable, in both directions. No password,
-object, key or token is printed or written to a receipt. With `--across-restart`, this Credential
-exchange follows the existing Host/team restart check; it does not establish Credential
-restoration or native application behavior.
+object, key or token is printed or written to a receipt. With `--across-restart`, the Credential
+exchange follows the controller's restart.
+
+Run `personal_live_bootstrap verify-account <directory> --across-restart` for a
+Personal-only endpoint with `[organizations] allow_creation = false`. In each of two Accounts,
+the registering Device writes an encrypted Host. A second admitted Device verifies and
+decrypts it. The service must reject an authenticated team creation with `403 policy.denied`.
+Once the private file `personal-restart.ready` contains exactly `ready\n` (LF), restart the
+same runtime with its existing storage and keys. Wait for pinned HTTPS readiness, then
+atomically publish `personal-restart.resume` containing exactly `resume\n` (LF) in that
+directory. The verifier must remain running. It waits up to 120 seconds and has a total
+240-second deadline.
+
+The retained Devices refresh with their original keys, verify and decrypt the pre-restart
+Host, write a signed edit, and verify it from the original Device. Team creation must still
+be denied. The Credential exchange then verifies new writes and cross-Account isolation.
+After success the fixture writes `personal-restart-acceptance.json` with exactly
+`{"personal_restart_existing_host_verified":true,"personal_restart_cross_device_write_verified":true,"personal_restart_team_creation_denied":true}`.
+The controller records the actual stop and start independently. For a team-enabled endpoint,
+use `--with-team --across-restart` with the existing `team-restart` handshake and receipt.
 
 The command writes `account-check.started` exclusively before its first request. Only a complete
 successful flow writes the separate `account-acceptance.json` containing exactly
