@@ -48,7 +48,7 @@ pub(super) async fn lose_commit_ack_at_write(
     reply
 }
 
-fn assert_unconfirmed(reply: &Reply, provider: &Provider) {
+pub(super) fn assert_unconfirmed(reply: &Reply, issuer: &str, secret: &str) {
     changed_problem(reply, 503, "organization.commit_outcome_unknown", true);
     assert_eq!(reply.header("content-type"), Some("application/problem+json"));
     assert!(reply.header("etag").is_none() && reply.header("location").is_none());
@@ -59,9 +59,7 @@ fn assert_unconfirmed(reply: &Reply, provider: &Provider) {
         assert!(fields.contains_key(key), "missing problem field {key}");
     }
     let body = std::str::from_utf8(&reply.body).unwrap();
-    let credentials = Provider::login_material().credentials;
-    let secret = std::str::from_utf8(credentials.client_secret.as_bytes()).unwrap();
-    assert!(!body.contains(secret) && !body.contains(&provider.issuer));
+    assert!(!body.contains(secret) && !body.contains(issuer));
 }
 
 #[tokio::test]
@@ -97,7 +95,9 @@ async fn postgres_auth_activation_https_lost_confirm_commit_recovers_original_re
         confirm(&tls, &browser, attempt, empty, &key),
     )
     .await;
-    assert_unconfirmed(&unconfirmed, &provider);
+    let credentials = Provider::login_material().credentials;
+    let secret = std::str::from_utf8(credentials.client_secret.as_bytes()).unwrap();
+    assert_unconfirmed(&unconfirmed, &provider.issuer, secret);
     let root = format!("/api/v1/orgs/{org}/auth-connection");
     let installed = send(&tls, &other_family, "GET", &root, &[], &[]).await;
     let active = connection(&installed, org, ConnectionStatus::Active);

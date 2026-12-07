@@ -1344,6 +1344,14 @@ A fresh native Account login, Device access, scoped audit, JWKS and retired endp
 are checked during the outage on SQLite and PostgreSQL. Hosted login
 navigation and the full managed-access profile have separate acceptance.
 
+Run `postgres_deployed_issuer_recovers_unconfirmed_activation` with the same Cargo options
+and the `replacement` issuer to rehearse a lost PostgreSQL commit acknowledgement.
+After verifying the login with the deployed issuer, Scoplen commits the confirmation but the
+original browser receives `organization.commit_outcome_unknown`. During the issuer outage a
+second browser family suspends the connection. Only the original family can recover its
+confirmation with the exact request and idempotency key. Recovery returns the activation
+receipt, leaves the suspension current, and preserves native access.
+
 The SQLite database is `scoplen.sqlite` in `server.data_dir`; migrations run before SQLite-backed
 roles start, and a migration failure stops startup. Before a pooled SQLite connection becomes
 available to another request, any remaining tracked transaction is rolled back; failed cleanup

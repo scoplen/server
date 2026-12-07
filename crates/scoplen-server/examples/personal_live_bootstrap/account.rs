@@ -63,6 +63,13 @@ mod online_backup;
 #[path = "password_change.rs"]
 mod password_change;
 
+#[path = "postgres_recovery.rs"]
+mod postgres_recovery;
+
+pub(super) async fn verify_postgres_recovery(https: &Https, directory: &Path) -> Result<()> {
+    Box::pin(postgres_recovery::verify(https, directory)).await
+}
+
 pub(super) async fn verify_online_backup(https: &Https, directory: &Path) -> Result<()> {
     online_backup::verify(https, directory, false).await
 }
@@ -752,7 +759,7 @@ impl PersonalConsumer {
         Ok(Self { account, first_token, device, token, snapshot, bootstrap, object, sequence: 1 })
     }
 
-    async fn exchange(mut self, https: &Https) -> Result<Self> {
+    async fn open_original_host(&self, https: &Https) -> Result<SecretBytes<32>> {
         let vault_key = admitted_vault_key(
             https,
             &self.device,
@@ -772,6 +779,11 @@ impl PersonalConsumer {
             1,
         )
         .await?;
+        Ok(vault_key)
+    }
+
+    async fn exchange(mut self, https: &Https) -> Result<Self> {
+        let vault_key = self.open_original_host(https).await?;
         self.object
             .insert(
                 FieldPath::field(1).map_err(|_| "Host edit path invalid")?,
@@ -1072,25 +1084,35 @@ async fn verify_team_isolation(
     Ok(())
 }
 
-async fn await_restart(directory: &Path) -> Result<()> {
-    super::write_private(&directory.join("team-restart.ready"), "ready")?;
+#[path = "personal_restart.rs"]
+mod personal_restart;
+
+fn require_absent_checkpoint_file(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("restart checkpoint file already exists"),
+        Err(_) => Err("could not inspect restart checkpoint file"),
+    }
+}
+
+async fn await_restart(directory: &Path, prefix: &str) -> Result<()> {
+    let resume = directory.join(format!("{prefix}.resume"));
+    require_absent_checkpoint_file(&resume)?;
+    super::write_private(&directory.join(format!("{prefix}.ready")), "ready")?;
     tokio::time::timeout(Duration::from_secs(120), async {
         loop {
-            match std::fs::metadata(directory.join("team-restart.resume")) {
-                Ok(_) => {
-                    return if super::read_bounded(&directory.join("team-restart.resume"), 16)?
-                        .as_str()
-                        == "resume\n"
-                    {
+            match std::fs::symlink_metadata(&resume) {
+                Ok(metadata) if metadata.is_file() => {
+                    return if super::read_bounded(&resume, 16)?.as_str() == "resume\n" {
                         Ok(())
                     } else {
-                        Err("invalid team restart resume signal")
+                        Err("invalid restart resume signal")
                     };
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                Err(_) => return Err("could not inspect team restart resume signal"),
+                _ => return Err("could not inspect a regular restart resume signal"),
             }
         }
     })
@@ -1123,6 +1145,9 @@ async fn exchange_accounts(
     with_team: bool,
     restart_directory: Option<&Path>,
 ) -> Result<()> {
+    if !with_team && let Some(directory) = restart_directory {
+        return Box::pin(personal_restart::verify(https, directory)).await;
+    }
     let first = PersonalConsumer::new(https).await?;
     if !with_team {
         let first = first.exchange(https).await?;
@@ -1148,7 +1173,7 @@ async fn exchange_accounts(
         if first.token.refresh_expires_in <= 240 || second.token.refresh_expires_in <= 240 {
             return Err("native refresh lifetime cannot span the bounded restart check");
         }
-        await_restart(directory).await?;
+        await_restart(directory, "team-restart").await?;
         first = first.refresh(https).await?;
         second = second.refresh(https).await?;
         verify_team_isolation(https, &first, &first_team, &second, &second_team).await?;
