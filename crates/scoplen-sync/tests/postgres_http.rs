@@ -792,6 +792,10 @@ async fn postgres_personal_router_keeps_unscoped_shared_vaults_closed() {
         (Method::POST, format!("/sync/v1/vaults/{shared}/epochs/1/retire")),
         (Method::POST, format!("/sync/v1/vaults/{shared}/members")),
         (Method::DELETE, format!("/sync/v1/vaults/{shared}/members/{account}")),
+        (
+            Method::GET,
+            format!("/sync/v1/vaults/{shared}/objects/{}/versions/1/author", Uuid::now_v7()),
+        ),
     ] {
         let response = send(&app, method, &path, vec![]).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");

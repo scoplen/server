@@ -25,6 +25,7 @@ use crate::{
         CurrentPrincipal, DeviceAuthenticationError, load_postgres_principal,
         load_sqlite_principal, lock_postgres_account_key_state,
     },
+    kms::LocalAuditSigner,
 };
 
 /// The exact native Device proof validated at the sync HTTP boundary.
@@ -1173,7 +1174,7 @@ impl SqliteStore {
         vault_id: VaultId,
         writes: &[ObjectWrite],
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
-        self.write_sync_batch_inner(vault_id, writes, None).await
+        self.write_sync_batch_inner(vault_id, writes, None, None).await
     }
 
     /// Apply a Personal write only while its owner and enrolled signer remain current.
@@ -1187,12 +1188,7 @@ impl SqliteStore {
         authorization: &PersonalMutation<'_>,
         writes: &[ObjectWrite],
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
-        self.write_sync_batch_inner(
-            vault_id,
-            writes,
-            Some(MutationAuthority::Personal(authorization)),
-        )
-        .await
+        self.write_sync_batch_inner(vault_id, writes, Some(authorization), None).await
     }
 
     /// Commit Shared object writes against the current admission, epoch and signer keys.
@@ -1204,10 +1200,10 @@ impl SqliteStore {
         vault_id: VaultId,
         access: SharedVaultAccess<'_>,
         writes: &[scoplen_api::sync::SyncWrite],
+        signer: &LocalAuditSigner,
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
         let writes = prepare_shared_writes(writes)?;
-        self.write_sync_batch_inner(vault_id, &writes, Some(MutationAuthority::Shared(access)))
-            .await
+        self.write_sync_batch_inner(vault_id, &writes, None, Some((access, signer))).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1215,20 +1211,26 @@ impl SqliteStore {
         &self,
         vault_id: VaultId,
         writes: &[ObjectWrite],
-        authorization: Option<MutationAuthority<'_>>,
+        personal: Option<&PersonalMutation<'_>>,
+        shared: Option<(SharedVaultAccess<'_>, &LocalAuditSigner)>,
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
         validate_batch(writes, self.sync_write_limits())?;
-        let mut transaction = if matches!(authorization, Some(MutationAuthority::Shared(_))) {
+        let mut transaction = if shared.is_some() {
             self.pool().begin_with("BEGIN IMMEDIATE").await?
         } else {
             self.pool().begin().await?
         };
-        if let Some(MutationAuthority::Shared(access)) = authorization {
-            Self::authorize_shared_write_tx(&mut transaction, vault_id, access, writes).await?;
-        }
+        let shared_writers = if let Some((access, signer)) = shared {
+            Some((
+                Self::authorize_shared_write_tx(&mut transaction, vault_id, access, writes).await?,
+                signer,
+            ))
+        } else {
+            None
+        };
         lock_vault(&mut transaction, vault_id).await?;
         let (current_seq, _) = vault_state(&mut transaction, vault_id).await?;
-        if let Some(MutationAuthority::Personal(authorization)) = authorization {
+        if let Some(authorization) = personal {
             let epoch =
                 check_sqlite_personal_mutation(&mut transaction, vault_id, authorization).await?;
             if writes.iter().any(|write| {
@@ -1329,6 +1331,20 @@ impl SqliteStore {
                 signer_device_id: write.signer_device_id,
             };
             insert_version(&mut transaction, vault_id, &change, written_at_ms).await?;
+            if let Some((writers, signer)) = &shared_writers {
+                let author = change
+                    .signer_device_id
+                    .and_then(|id| writers.get(&id))
+                    .ok_or(SyncStoreError::AuthorizationUnavailable)?;
+                Self::retain_shared_object_author(
+                    &mut transaction,
+                    vault_id,
+                    &change,
+                    author,
+                    signer,
+                )
+                .await?;
+            }
             sqlx::query(
                 "INSERT INTO sync_objects \
                 (vault_id, object_id, sequence, envelope, tombstone, signer_device_id, key_epoch, written_at_ms) \
@@ -1356,7 +1372,7 @@ impl SqliteStore {
             .bind(vault_id.as_slice())
             .execute(&mut *transaction)
             .await?;
-        if let Some(MutationAuthority::Shared(access)) = authorization {
+        if let Some((access, _)) = shared {
             Self::recheck_shared_device_tx(&mut transaction, access).await?;
         }
         transaction.commit().await.map_err(|_| SyncStoreError::CommitOutcomeUnknown)?;
@@ -1618,7 +1634,7 @@ impl PostgresStore {
         vault_id: VaultId,
         writes: &[ObjectWrite],
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
-        self.write_sync_batch_inner(vault_id, writes, None).await
+        self.write_sync_batch_inner(vault_id, writes, None, None).await
     }
 
     /// Apply a Personal write only while its owner and enrolled signer remain current.
@@ -1632,12 +1648,7 @@ impl PostgresStore {
         authorization: &PersonalMutation<'_>,
         writes: &[ObjectWrite],
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
-        self.write_sync_batch_inner(
-            vault_id,
-            writes,
-            Some(MutationAuthority::Personal(authorization)),
-        )
-        .await
+        self.write_sync_batch_inner(vault_id, writes, Some(authorization), None).await
     }
 
     /// Commit Shared object writes against the current admission, epoch and signer keys.
@@ -1649,10 +1660,10 @@ impl PostgresStore {
         vault_id: VaultId,
         access: SharedVaultAccess<'_>,
         writes: &[scoplen_api::sync::SyncWrite],
+        signer: &LocalAuditSigner,
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
         let writes = prepare_shared_writes(writes)?;
-        self.write_sync_batch_inner(vault_id, &writes, Some(MutationAuthority::Shared(access)))
-            .await
+        self.write_sync_batch_inner(vault_id, &writes, None, Some((access, signer))).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1660,14 +1671,20 @@ impl PostgresStore {
         &self,
         vault_id: VaultId,
         writes: &[ObjectWrite],
-        authorization: Option<MutationAuthority<'_>>,
+        personal: Option<&PersonalMutation<'_>>,
+        shared: Option<(SharedVaultAccess<'_>, &LocalAuditSigner)>,
     ) -> Result<Vec<WriteReceipt>, SyncStoreError> {
         validate_batch(writes, self.sync_write_limits())?;
         let mut transaction = self.pool().begin().await?;
-        if let Some(MutationAuthority::Shared(access)) = authorization {
-            Self::authorize_shared_write_tx(&mut transaction, vault_id, access, writes).await?;
-        }
-        if let Some(MutationAuthority::Personal(authorization)) = authorization {
+        let shared_writers = if let Some((access, signer)) = shared {
+            Some((
+                Self::authorize_shared_write_tx(&mut transaction, vault_id, access, writes).await?,
+                signer,
+            ))
+        } else {
+            None
+        };
+        if let Some(authorization) = personal {
             let epoch =
                 check_postgres_personal_mutation(&mut transaction, vault_id, authorization).await?;
             if writes.iter().any(|write| {
@@ -1770,6 +1787,20 @@ impl PostgresStore {
                 signer_device_id: write.signer_device_id,
             };
             insert_version_postgres(&mut transaction, vault_id, &change, written_at_ms).await?;
+            if let Some((writers, signer)) = &shared_writers {
+                let author = change
+                    .signer_device_id
+                    .and_then(|id| writers.get(&id))
+                    .ok_or(SyncStoreError::AuthorizationUnavailable)?;
+                Self::retain_shared_object_author(
+                    &mut transaction,
+                    vault_id,
+                    &change,
+                    author,
+                    signer,
+                )
+                .await?;
+            }
             sqlx::query(
                 "INSERT INTO sync_objects
                  (vault_id, object_id, sequence, envelope, tombstone, signer_device_id, key_epoch, written_at_ms)
@@ -1804,7 +1835,7 @@ impl PostgresStore {
             },
         )
         .await?;
-        if let Some(MutationAuthority::Shared(access)) = authorization {
+        if let Some((access, _)) = shared {
             Self::recheck_shared_device_tx(&mut transaction, access).await?;
         }
         transaction.commit().await.map_err(|_| SyncStoreError::CommitOutcomeUnknown)?;

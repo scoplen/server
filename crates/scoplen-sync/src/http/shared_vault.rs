@@ -18,6 +18,7 @@ use scoplen_api::sync::{
 };
 use scoplen_store::{
     device_authentication::CurrentPrincipal,
+    kms::AuditCheckpointSigner,
     organizations::{
         OrganizationStoreError as StoreError,
         shared_vault::{SharedVaultAdmissionError, SharedVaultCreateError, SharedVaultEpochError},
@@ -254,6 +255,61 @@ pub(super) async fn read_keys(
     Ok(Some(cbor_response(body)))
 }
 
+pub(super) async fn object_author<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    Path((vault, object, sequence)): Path<(String, String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let vault = parse_uuid(&vault, "vault", &instance)?;
+    let object = parse_uuid(&object, "object", &instance)?;
+    let version = sequence
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0 && value.to_string() == sequence)
+        .ok_or_else(|| {
+            SyncHttpError::invalid(&instance, "Sequence must be a canonical positive decimal.")
+        })?;
+    if uri.path()
+        != format!(
+            "/sync/v1/vaults/{}/objects/{}/versions/{version}/author",
+            Uuid::from_bytes(vault),
+            Uuid::from_bytes(object),
+        )
+    {
+        return Err(SyncHttpError::invalid(&instance, "Author proof paths must be canonical."));
+    }
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    require_bodyless(&uri, body, &instance).await?;
+    let audit = state
+        .shared_vault_signer
+        .as_deref()
+        .ok_or_else(|| SyncHttpError::invalid_stored_response(&instance))?
+        .verification_key();
+    let proof = state
+        .store
+        .read_shared_object_author(
+            vault,
+            object,
+            version,
+            storage::SharedVaultAccess { device: &device, expires_at },
+            &audit,
+            state.read_body_limits.0,
+        )
+        .await
+        .map_err(|error| SyncHttpError::from_store(error, &instance))?;
+    Ok(cbor_response(
+        proof.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
+    ))
+}
+
 pub(super) async fn recipient_roster<A: SyncAuthenticator>(
     State(state): State<SyncHttpState<A>>,
     Path(vault): Path<String>,
@@ -300,6 +356,39 @@ pub(super) async fn recipient<A: SyncAuthenticator>(
     let recipient = state
         .store
         .shared_vault_recipient(&device, expires_at, vault, membership)
+        .await
+        .map_err(|error| problem(error, &instance))?;
+    Ok(cbor_response(
+        recipient.to_cbor().map_err(|_| SyncHttpError::invalid_stored_response(&instance))?,
+    ))
+}
+
+pub(super) async fn teammate_key_publication<A: SyncAuthenticator>(
+    State(state): State<SyncHttpState<A>>,
+    Path((organization, membership)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> SyncResult<Response> {
+    let instance = request_id(&headers);
+    let organization = Uuid::from_bytes(parse_uuid(&organization, "organization", &instance)?);
+    let membership = Uuid::from_bytes(parse_uuid(&membership, "membership", &instance)?);
+    if uri.path() != format!("/sync/v1/orgs/{organization}/members/{membership}/key-publication") {
+        return Err(SyncHttpError::invalid(
+            &instance,
+            "Key publication paths must use canonical UUIDv7.",
+        ));
+    }
+    let (device, expires_at) = state
+        .authenticator
+        .authenticate_shared_vault(&method, &uri, &headers)
+        .await
+        .map_err(|error| SyncHttpError::from_auth(error, &instance))?;
+    require_bodyless(&uri, body, &instance).await?;
+    let recipient = state
+        .store
+        .teammate_key_publication(&device, expires_at, organization, membership)
         .await
         .map_err(|error| problem(error, &instance))?;
     Ok(cbor_response(

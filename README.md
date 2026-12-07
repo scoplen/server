@@ -56,10 +56,14 @@ authenticated router. The PostgreSQL path has been exercised through HTTP/CBOR a
 17. The API listener mounts the Personal session, account-key read and publication, vault-key read,
 changes, snapshot, version read, signed object write, ACK, and notification routes. It verifies the enrolled
 device token, exact method/path/ath DPoP proof, durable replay claim, current device certificate,
-required scope, and Personal vault ownership. After authentication and scope checks, absent and
-foreign Personal vault ids return the same `404 sync.object_not_found` without exposing resource
-metadata. Writes verify the envelope signature and current key epoch; writes and ACKs recheck
-authorization inside the storage transaction. Notifications
+required scope, and Personal vault ownership. Before Shared vault admission, an enrolled Device
+can use `GET /sync/v1/orgs/{org}/members/{membership}/key-publication` to read the current
+public Account keys of an active teammate in the same Organization. The lookup requires
+`sync:read` and returns one uncached CBOR publication.
+After authentication and scope checks, absent and foreign Personal vault ids return the same
+`404 sync.object_not_found` without exposing resource metadata. Writes verify the envelope
+signature and current key epoch. Writes and ACKs recheck authorization inside the storage
+transaction. Notifications
 require `sync:read`, close at token expiry, and recheck current device/account authorization every
 second and before sending events. State checks and event sends have bounded deadlines so stalled
 storage or a non-reading peer cannot retain a subscription until token expiry. The listener and
@@ -75,6 +79,15 @@ result remains uncertain and must never trigger automatic batch replay. Shared-v
 remain unmounted. The retired Personal invitation/enrollment and pairing entry points are
 removed from the server, including their verifier, storage adapters, authorization and worker
 maintenance. Historical migrations and tables remain intact and unused by runtime.
+
+The Shared vault acceptance router retains an audit-signed author proof in the same
+transaction as each object version. A current recipient can retrieve the exact proof at
+`GET /sync/v1/vaults/{vault}/objects/{object}/versions/{sequence}/author` and verify
+the retained version using the independently trusted writer and deployment keys.
+The proof remains available to current recipients after the writer leaves and expires
+with the version. The ordinary API listener requires the separate Shared vault activation gate
+before serving this route.
+
 Operator tokens retain the published inert legacy scope claim; it authorizes no current business
 operation or Account/Device entry. Existing
 Accounts and Devices keep authentication and sync. Native Account registration, exact
