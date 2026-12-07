@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: scoplen/proto
-          ref: c1c935d78318ce2ce62c05b6a0a448e98d852cae
+          ref: e45c48b022ea8f149b06275edef306bcaa35cfbf
           path: proto
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:

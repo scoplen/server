@@ -662,6 +662,17 @@ impl SyncBackend {
         >
     );
     backend_async!(
+        teammate_key_publication(
+            device: &CurrentPrincipal,
+            expires_at: u64,
+            organization: Uuid,
+            membership: Uuid,
+        ) -> Result<
+            api::SyncVaultRecipient,
+            scoplen_store::organizations::OrganizationStoreError,
+        >
+    );
+    backend_async!(
         shared_vault_recipient(
             device: &CurrentPrincipal,
             expires_at: u64,
@@ -790,7 +801,7 @@ pub fn router<A: SyncAuthenticator>(store: impl Into<SyncBackend>, authenticator
     router_with_notifications(store, authenticator, NotificationHub::default())
 }
 
-/// Mount only the Personal routes whose production authorization is available.
+/// Mount the production Personal sync routes and the authorized teammate key lookup.
 /// Shared-vault mutation and public account-root rotation remain closed.
 pub fn personal_router<A: SyncAuthenticator>(
     store: impl Into<SyncBackend>,
@@ -867,6 +878,10 @@ fn sync_router<A: SyncAuthenticator>(state: SyncHttpState<A>) -> Router {
     let mut router = Router::new()
         .route("/sync/v1/session", post(session::<A>))
         .route("/sync/v1/keys", get(keys_get::<A>).put(keys_put::<A>))
+        .route(
+            "/sync/v1/orgs/{org}/members/{membership}/key-publication",
+            get(shared_vault::teammate_key_publication::<A>),
+        )
         .route("/sync/v1/notify", get(notification::notify::<A>).connect(notification::notify::<A>))
         .route("/sync/v1/vaults/{vault}/keys", get(vault_keys::<A>))
         .route("/sync/v1/vaults/{vault}/changes", get(changes::<A>))
