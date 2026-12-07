@@ -784,8 +784,20 @@ impl SyncBackend {
             vault_id: storage::VaultId,
             access: storage::SharedVaultAccess<'_>,
             writes: &[api::SyncWrite],
+            signer: &LocalAuditSigner,
         )
             -> Result<Vec<storage::WriteReceipt>, storage::SyncStoreError>
+    );
+    backend_async!(
+        read_shared_object_author(
+            vault: storage::VaultId,
+            object: storage::ObjectId,
+            sequence: u64,
+            access: storage::SharedVaultAccess<'_>,
+            trusted_audit: &[u8; 32],
+            limits: api::SyncReadLimits,
+        )
+            -> Result<api::SyncSharedObjectAuthor, storage::SyncStoreError>
     );
     backend_async!(
         ack_shared_sync_cursor(
@@ -895,6 +907,10 @@ fn sync_router<A: SyncAuthenticator>(state: SyncHttpState<A>) -> Router {
             .route("/sync/v1/vaults/{vault}/members", post(shared_vault::admit::<A>))
             .route("/sync/v1/vaults/{vault}/epochs", post(shared_vault::publish_epoch::<A>))
             .route("/sync/v1/vaults/{vault}/recipients", get(shared_vault::recipient_roster::<A>))
+            .route(
+                "/sync/v1/vaults/{vault}/objects/{object}/versions/{sequence}/author",
+                get(shared_vault::object_author::<A>),
+            )
             .route(
                 "/sync/v1/vaults/{vault}/recipients/{membership}",
                 get(shared_vault::recipient::<A>),
@@ -1407,7 +1423,9 @@ async fn objects<A: SyncAuthenticator>(
     let limits = state.write_body_limits.codec_limits();
     let batch = decode_write_batch(&body, limits, &instance)?;
     let receipts = if let Some(authority) = access.shared() {
-        state.store.write_shared_sync_batch(vault, authority, &batch.writes).await
+        let signer = state.shared_vault_signer.as_deref()
+            .ok_or_else(|| SyncHttpError::invalid_stored_response(&instance))?;
+        state.store.write_shared_sync_batch(vault, authority, &batch.writes, signer).await
     } else {
         let epochs = state.authenticator.validate_write(access.identity, vault, &batch.writes).await
             .map_err(|error| SyncHttpError::from_auth(error, &instance))?;

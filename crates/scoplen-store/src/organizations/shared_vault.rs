@@ -5,11 +5,12 @@ use scoplen_api::sync::{
     MAX_SYNC_VAULT_KEY_EPOCHS, MAX_SYNC_VAULT_RECIPIENTS, SessionVault, SyncAddVaultMemberRequest,
     SyncAddVaultMemberResponse, SyncChangesQuery, SyncCreateVaultRequest, SyncCreateVaultResponse,
     SyncPublishVaultEpochRequest, SyncPublishVaultEpochResponse, SyncReadLimits,
-    SyncSharedVaultKey, SyncSharedVaultKeyDelivery, SyncSharedVaultKeyPublication,
-    SyncVaultRecipient, SyncVaultRecipientsResponse, VaultKind,
+    SyncSharedObjectAuthor, SyncSharedVaultKey, SyncSharedVaultKeyDelivery,
+    SyncSharedVaultKeyPublication, SyncVaultRecipient, SyncVaultRecipientsResponse, VaultKind,
 };
 use scoplen_crypto::{
-    ObjectEnvelope, SharedVaultAuthorityContext, SharedVaultAuthorityReceipt, SharedVaultKeyWrap,
+    DeviceCertificate, ObjectEnvelope, SharedObjectAuthorityContext, SharedObjectAuthorityReceipt,
+    SharedVaultAuthorityContext, SharedVaultAuthorityReceipt, SharedVaultKeyWrap,
     SharedVaultWrapContext, SharedVaultWrapOperation, SharedVaultWrapParty,
 };
 use sqlx::{Postgres, Row, Sqlite, Transaction};
@@ -23,9 +24,32 @@ use super::{
 use crate::{
     kms::LocalAuditSigner,
     sync::{
-        ChangePage, ObjectId, ObjectWrite, SharedVaultAccess, SyncChange, SyncStoreError, VaultId,
+        ChangePage, DeviceId, ObjectId, ObjectWrite, SharedVaultAccess, SyncChange, SyncStoreError,
+        VaultId,
     },
 };
+
+pub(crate) struct SharedObjectWriter {
+    organization: Uuid,
+    membership: Uuid,
+    admission: Uuid,
+    root: [u8; 32],
+    certificate: DeviceCertificate,
+    certificate_bytes: Vec<u8>,
+}
+
+fn author_id(bytes: &[u8]) -> Result<Uuid, SyncStoreError> {
+    Uuid::from_slice(bytes).map_err(|_| SyncStoreError::CorruptRow("shared object author"))
+}
+
+fn author_certificate(bytes: &[u8]) -> Result<DeviceCertificate, SyncStoreError> {
+    let certificate = DeviceCertificate::decode(bytes)
+        .map_err(|_| SyncStoreError::CorruptRow("shared object author certificate"))?;
+    if !certificate.encode().is_ok_and(|canonical| canonical == bytes) {
+        return Err(SyncStoreError::CorruptRow("shared object author certificate"));
+    }
+    Ok(certificate)
+}
 
 fn data_access_error(error: Error) -> SyncStoreError {
     match error {
@@ -160,7 +184,7 @@ macro_rules! shared_vaults {
 
             pub(crate) async fn authorize_shared_write_tx(
                 tx: &mut Transaction<'_, $db>, vault: VaultId, access: SharedVaultAccess<'_>, writes: &[ObjectWrite],
-            ) -> Result<(), SyncStoreError> {
+            ) -> Result<std::collections::BTreeMap<DeviceId, SharedObjectWriter>, SyncStoreError> {
                 let mut signers = std::collections::BTreeMap::new();
                 for write in writes {
                     let device = write.signer_device_id.ok_or(SyncStoreError::InvalidSharedEnvelope)?;
@@ -200,7 +224,29 @@ macro_rules! shared_vaults {
                     if principal.account_id != account {
                         return Err(SyncStoreError::AccessDenied);
                     }
-                    certificates.insert(device, principal.signing_public_key);
+                    let row = sqlx::query::<$db>(
+                        "SELECT o.organization_id, a.membership_id, a.admission_id,
+                                i.account_signing_public_key, d.certificate
+                         FROM organization_shared_vaults o
+                         JOIN organization_shared_vault_admissions a ON a.vault_id=o.vault_id
+                         JOIN identity_devices d ON d.account_id=a.account_id
+                         JOIN identity_accounts i ON i.account_id=d.account_id
+                         WHERE o.vault_id=$1 AND a.account_id=$2 AND d.device_id=$3",
+                    ).bind(vault.as_slice()).bind(account.as_slice()).bind(device.as_slice())
+                        .fetch_optional(&mut **tx).await?.ok_or(SyncStoreError::AuthorizationUnavailable)?;
+                    let certificate_bytes: Vec<u8> = row.try_get("certificate")?;
+                    let certificate = author_certificate(&certificate_bytes)?;
+                    if certificate.signing_public_key.as_slice() != principal.signing_public_key.as_slice() {
+                        return Err(SyncStoreError::AuthorizationUnavailable);
+                    }
+                    let root: Vec<u8> = row.try_get("account_signing_public_key")?;
+                    certificates.insert(device, SharedObjectWriter {
+                        organization: author_id(&row.try_get::<Vec<u8>,_>("organization_id")?)?,
+                        membership: author_id(&row.try_get::<Vec<u8>,_>("membership_id")?)?,
+                        admission: author_id(&row.try_get::<Vec<u8>,_>("admission_id")?)?,
+                        root: root.try_into().map_err(|_| SyncStoreError::CorruptRow("writer Account root"))?,
+                        certificate, certificate_bytes,
+                    });
                 }
                 for write in writes {
                     let envelope = ObjectEnvelope::decode(&write.envelope).map_err(|_| SyncStoreError::InvalidSharedEnvelope)?;
@@ -208,14 +254,14 @@ macro_rules! shared_vaults {
                     if write.signer_device_id != Some(signer) || write.key_epoch != u64::from(envelope.key_epoch) {
                         return Err(SyncStoreError::InvalidSharedEnvelope);
                     }
-                    let key = certificates.get(&signer).ok_or(SyncStoreError::AccessDenied)?;
-                    envelope.verify_signature(Uuid::from_bytes(vault), Uuid::from_bytes(write.object_id), key)
+                    let writer = certificates.get(&signer).ok_or(SyncStoreError::AccessDenied)?;
+                    envelope.verify_signature(Uuid::from_bytes(vault), Uuid::from_bytes(write.object_id), &writer.certificate.signing_public_key)
                         .map_err(|_| SyncStoreError::InvalidSharedEnvelope)?;
                     if write.key_epoch != epoch {
                         return Err(SyncStoreError::EpochConflict { current_epoch: epoch });
                     }
                 }
-                Ok(())
+                Ok(certificates)
             }
 
             pub(crate) async fn recheck_shared_device_tx(
@@ -253,6 +299,101 @@ macro_rules! shared_vaults {
                 Self::recheck_shared_device_tx(&mut tx, access).await?;
                 tx.commit().await?;
                 Ok(history)
+            }
+
+            pub(crate) async fn retain_shared_object_author(
+                tx: &mut Transaction<'_, $db>, vault: VaultId, change: &SyncChange,
+                writer: &SharedObjectWriter, signer: &LocalAuditSigner,
+            ) -> Result<(), SyncStoreError> {
+                let context = SharedObjectAuthorityContext {
+                    organization: writer.organization,
+                    vault: Uuid::from_bytes(vault),
+                    object: Uuid::from_bytes(change.object_id),
+                    sequence: change.sequence,
+                    epoch: u32::try_from(change.key_epoch)
+                        .map_err(|_| SyncStoreError::InvalidSharedEnvelope)?,
+                    tombstone: change.tombstone,
+                    writer_account: writer.certificate.account_id,
+                    writer_membership: writer.membership,
+                    writer_admission: writer.admission,
+                    writer_device: writer.certificate.device_id,
+                };
+                let receipt = signer.issue_shared_object_author(
+                    context, &writer.root, &writer.certificate, &change.envelope,
+                ).map_err(|_| SyncStoreError::AuthorizationUnavailable)?.encode();
+                sqlx::query::<$db>(
+                    "INSERT INTO organization_shared_object_author_evidence (
+                        vault_id, object_id, sequence, writer_membership_id, writer_admission_id,
+                        writer_account_signing_key, device_certificate, authority_receipt
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+                ).bind(vault.as_slice()).bind(change.object_id.as_slice())
+                    .bind(i64::try_from(change.sequence).map_err(|_| SyncStoreError::SequenceExhausted)?)
+                    .bind(writer.membership.as_bytes().as_slice()).bind(writer.admission.as_bytes().as_slice())
+                    .bind(writer.root.as_slice()).bind(&writer.certificate_bytes).bind(receipt.as_slice())
+                    .execute(&mut **tx).await?;
+                Ok(())
+            }
+
+            /// Serve the exact proof for one eligible retained Shared version.
+            /// # Errors
+            /// Rejects withdrawn access, missing or retired versions, and corrupt evidence.
+            pub async fn read_shared_object_author(
+                &self, vault: VaultId, object: ObjectId, sequence: u64, access: SharedVaultAccess<'_>,
+                trusted_audit: &[u8;32], limits: SyncReadLimits,
+            ) -> Result<SyncSharedObjectAuthor, SyncStoreError> {
+                let sql_sequence = i64::try_from(sequence).map_err(|_| SyncStoreError::VaultNotFound)?;
+                let max_envelope = i64::try_from(limits.max_envelope_bytes)
+                    .map_err(|_| SyncStoreError::AuthorizationUnavailable)?;
+                let mut tx = self.pool.begin_with($begin).await?;
+                Self::authorize_shared_data_tx(&mut tx, vault, access).await?;
+                crate::sync::$lock_data(&mut tx, vault).await?;
+                let row = sqlx::query::<$db>(
+                    "SELECT o.organization_id, v.signer_device_id, v.key_epoch, v.tombstone,
+                            CASE WHEN length(v.envelope) <= $4 THEN v.envelope END AS envelope,
+                            e.writer_membership_id, e.writer_admission_id, e.writer_account_signing_key,
+                            e.device_certificate, e.authority_receipt
+                     FROM sync_object_versions v
+                     JOIN organization_shared_vaults o ON o.vault_id=v.vault_id
+                     LEFT JOIN organization_shared_object_author_evidence e
+                       ON e.vault_id=v.vault_id AND e.object_id=v.object_id AND e.sequence=v.sequence
+                     WHERE v.vault_id=$1 AND v.object_id=$2 AND v.sequence=$3
+                       AND NOT EXISTS (SELECT 1 FROM sync_vault_retired_epochs r
+                                       WHERE r.vault_id=v.vault_id AND r.epoch=v.key_epoch)",
+                ).bind(vault.as_slice()).bind(object.as_slice()).bind(sql_sequence).bind(max_envelope)
+                    .fetch_optional(&mut *tx).await?.ok_or(SyncStoreError::VaultNotFound)?;
+                let proof_bytes: Vec<u8> = row.try_get::<Option<Vec<u8>>,_>("authority_receipt")?
+                    .ok_or(SyncStoreError::CorruptRow("shared object author receipt"))?;
+                let envelope = row.try_get::<Option<Vec<u8>>,_>("envelope")?
+                    .ok_or(SyncStoreError::CorruptRow("shared object author envelope"))?;
+                let proof = SyncSharedObjectAuthor {
+                    writer_membership: author_id(&row.try_get::<Vec<u8>,_>("writer_membership_id")?)?,
+                    writer_admission: author_id(&row.try_get::<Vec<u8>,_>("writer_admission_id")?)?,
+                    writer_account_signing_key: row.try_get::<Vec<u8>,_>("writer_account_signing_key")?
+                        .try_into().map_err(|_| SyncStoreError::CorruptRow("writer Account root"))?,
+                    device_certificate: author_certificate(&row.try_get::<Vec<u8>,_>("device_certificate")?)?,
+                    authority_receipt: SharedObjectAuthorityReceipt::decode(&proof_bytes)
+                        .map_err(|_| SyncStoreError::CorruptRow("shared object author receipt"))?,
+                };
+                let context = SharedObjectAuthorityContext {
+                    organization: author_id(&row.try_get::<Vec<u8>,_>("organization_id")?)?,
+                    vault: Uuid::from_bytes(vault),
+                    object: Uuid::from_bytes(object),
+                    sequence,
+                    epoch: u32::try_from(row.try_get::<i64,_>("key_epoch")?)
+                        .map_err(|_| SyncStoreError::CorruptRow("shared object author epoch"))?,
+                    tombstone: row.try_get("tombstone")?,
+                    writer_account: proof.device_certificate.account_id,
+                    writer_membership: proof.writer_membership,
+                    writer_admission: proof.writer_admission,
+                    writer_device: author_id(&row.try_get::<Vec<u8>,_>("signer_device_id")?)?,
+                };
+                proof.authority_receipt.verify(
+                    context, &proof.writer_account_signing_key, &proof.device_certificate,
+                    &envelope, trusted_audit,
+                ).map_err(|_| SyncStoreError::CorruptRow("shared object author signature"))?;
+                Self::recheck_shared_device_tx(&mut tx, access).await?;
+                tx.commit().await?;
+                Ok(proof)
             }
             /// Create a Shared vault and its creator admission with audited authority evidence.
             ///

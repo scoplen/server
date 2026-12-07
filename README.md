@@ -79,6 +79,15 @@ result remains uncertain and must never trigger automatic batch replay. Shared-v
 remain unmounted. The retired Personal invitation/enrollment and pairing entry points are
 removed from the server, including their verifier, storage adapters, authorization and worker
 maintenance. Historical migrations and tables remain intact and unused by runtime.
+
+The Shared vault acceptance router retains an audit-signed author proof in the same
+transaction as each object version. A current recipient can retrieve the exact proof at
+`GET /sync/v1/vaults/{vault}/objects/{object}/versions/{sequence}/author` and verify
+the retained version using the independently trusted writer and deployment keys.
+The proof remains available to current recipients after the writer leaves and expires
+with the version. The ordinary API listener requires the separate Shared vault activation gate
+before serving this route.
+
 Operator tokens retain the published inert legacy scope claim; it authorizes no current business
 operation or Account/Device entry. Existing
 Accounts and Devices keep authentication and sync. Native Account registration, exact
