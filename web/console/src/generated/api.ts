@@ -1,4 +1,4 @@
-// Source: https://raw.githubusercontent.com/scoplen/proto/d2efc5f94ae3b0700202400a1a1f2e5cba7b8145/crates/scoplen-api/openapi/types.ts
+// Source: https://raw.githubusercontent.com/scoplen/proto/9a18602c84867a521a0d6b31d1910a68fd5c046b/crates/scoplen-api/openapi/types.ts
 // SPDX-License-Identifier: Apache-2.0
 // Generated from v1.yaml by the Scoplen OpenAPI generator.
 
@@ -383,10 +383,10 @@ export type OrganizationAuthGovernanceSetting = { organization_id: string; revis
 export const hostedTeamBindingConsolePath = "/bind-team" as const;
 export interface HostedTeamBindingStart {
   id: string;
-  cloud_account_id: string;
+  hosting_tenant_id: string;
 }
 export interface HostedTeamBindingContext extends HostedTeamBindingStart {
-  cloud_origin: string;
+  hosting_origin: string;
   deployment_origin: string;
   allocation_id: string;
 }

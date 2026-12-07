@@ -27,10 +27,12 @@ also rechecks the origin inside its setup initialization transaction. Explicit l
 replace only a pending entitlement; completed setup requires an identity-preserving migration
 procedure before its origin can change.
 
-The Rust protocol consumers and generated console API types use the published
-`proto@cb93ede` revision. This workspace consumes `scoplen-api`, `scoplen-crypto` and
+The Rust protocol consumers, route validation and generated Console API types use the same
+exact Proto revision. This workspace consumes `scoplen-api`, `scoplen-crypto` and
 `scoplen-model`, with the reviewed `ssh-key` scalar-decoding fix pinned to the same revision.
-This revision includes Account password, Device admission and Organization inventory contracts,
+[Cargo manifest](../Cargo.toml) · [Console synchronizer](../scripts/sync-console-contract.mjs)
+
+The pinned contracts include Account password, Device admission and Organization inventory,
 plus bounded immutable Organization audit queries, range verification and typed named-member
 Host Grants. D-150 adds shared single-Host access-request codecs, exact Device/browser scopes,
 the request-access rule generator and the Audit `access_request` kind. Production storage,
@@ -38,6 +40,10 @@ HTTP routes, worker expiry and Console wiring remain separate consumer implement
 The Console accepts the closed Audit `grant` kind. It removes retired
 Personal invitation/enrollment and pairing formats. Consuming these
 contracts alone grants no authority; the native Account-entry adapters mount all five endpoints.
+
+D-181 supplies the Hosted Team binding wire types. Implementing the hosted service and
+native Owner routes is tracked in the Official Global hosting acceptance.
+[Hosted Team binding status](https://github.com/plystra/scoplen-docs/blob/main/17-implementation-roadmap.md#official-global-hosting)
 
 Organization audit reads reuse the transaction-current Account actor, active tenant/Membership
 and Cedar graph used by inventory. The exact `audit:read` operation map does not imply
