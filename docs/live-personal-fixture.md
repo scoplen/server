@@ -256,11 +256,17 @@ pwsh -File scripts/test-native-postgres-recovery.ps1 `
 The Client registers and admits two independent Devices through the public HTTPS endpoint.
 Team creation stays disabled. The first Device uses the ordinary Personal Add host intent and
 the second Device observes the Host and default Login through its inventory subscription.
-The controller stops only its Scoplen process. The first Device saves another Host offline
-and retains its queued writes. After starting the same Scoplen deployment, the second Device
-receives that Host on reconnect. The controller verifies that the original PostgreSQL container
+The Client Core test first cuts the second Device's loopback network route with both stores
+open. The online Device's write reaches the service and the disconnected Device saves its own
+Host locally. Both inventories catch up after restoring that Device's route. The controller
+then stops only its Scoplen process. The first Device saves another Host offline and retains
+its queued writes. After starting the same deployment, the second Device receives that Host.
+The controller verifies that the original PostgreSQL container
 stayed running and that the endpoint negotiated TLS 1.3 and `h2` with the fixture CA before
 and after restarting Scoplen. Trust applies to the test processes alone.
+
+Add `-VerifyPostgresTls` to the same command to verify the database connection before and
+after restart and exercise the incorrect database hostname and CA cases.
 
 The controller releases the PostgreSQL container and volume after each run. Successful runs
 remove private temporary files and failed runs retain private diagnostics. Native desktop
