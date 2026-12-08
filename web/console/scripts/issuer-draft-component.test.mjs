@@ -31,7 +31,7 @@ test("team issuer settings start closed to writes until the selected organizatio
       onBusy() {},
     }),
   );
-  assert.match(html, /Connect Plystra Auth/);
+  assert.match(html, /Connect EvenRel/);
   assert.match(html, /aria-busy="true"/);
   assert.match(html, /Read current draft/);
   assert.doesNotMatch(

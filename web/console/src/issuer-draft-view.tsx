@@ -484,7 +484,7 @@ export function IssuerDraftPanel({
       aria-busy={busy || connectionBusy}
     >
       <h2 id="issuer-draft-heading">
-        {t("Connect Plystra Auth", "连接 Plystra Auth")}
+        {t("Connect EvenRel", "连接 EvenRel")}
       </h2>
       <p>
         {t(

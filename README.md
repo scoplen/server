@@ -460,7 +460,7 @@ authenticated channel. The command reads the existing signer and can run while t
 stopped. Keep the audit signing file on the host.
 
 For an Organization that needs corporate sign-in or directory provisioning, the optional
-integration uses your existing Plystra Auth instance. Its administrator manages upstream
+integration uses your existing EvenRel instance. Its administrator manages upstream
 SAML or OIDC connections and SCIM provisioning there. Scoplen remains responsible for
 team membership, vault keys and permission to access each SSH resource.
 
@@ -488,7 +488,7 @@ The current CLI supports two preparation steps:
    ```
 
 To save a proposed instance, sign in to the Console as an Organization Owner or
-Administrator, select the team, then open **Settings → Connect Plystra Auth**. Enter the
+Administrator, select the team, then open **Settings → Connect EvenRel**. Enter the
 Auth instance's issuer URL and choose **Save draft**. Return to the same team to review
 the saved address. To replace it, review and cancel the current generation before saving
 another address. The Console labels the draft as untested.
@@ -1417,7 +1417,7 @@ as CI does; both Personal suites use the same test deployment key and may share 
 Operator HTTP quota fixtures set both the exhausted count and a fresh full window, clearing
 failure cooldowns so quota-before-parsing assertions remain valid across minute boundaries.
 
-The D-164 deployed-issuer acceptance cases use disposable Plystra Auth deployments over
+The D-164 deployed-issuer acceptance cases use disposable EvenRel deployments over
 certificate-verified HTTPS. Register a confidential human-login client for each issuer's
 exact Scoplen callback with the test router origin `https://example.com`.
 Pass the path of a private JSON fixture in `SCOPLEN_ACCEPTANCE_ISSUER_FIXTURE`.
