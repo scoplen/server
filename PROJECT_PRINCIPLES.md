@@ -13,7 +13,7 @@ self-hosted server, host agent, administration CLI, and native Console delivery 
   [Repository boundary](https://github.com/plystra/scoplen-docs/blob/main/02-workspace-and-repositories.md)
 - Native Accounts, invitations, team authorization and encrypted sharing operate independently.
   The optional enterprise integration consumes the selected identity provider's public
-  interface. Upstream identity connections and directory provisioning belong to Plystra Auth.
+  interface. EvenRel handles upstream identity connections and directory provisioning.
 - Rust protocol consumers, the reviewed `ssh-key` patch, route-contract CI and console artifacts
   share the published revision in [Cargo.toml](Cargo.toml). D-155 admits the five existing Snippet library operations for
   genuine Account-browser families, with current scope/tenant/Cedar checks, original-family

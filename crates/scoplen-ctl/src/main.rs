@@ -25,7 +25,7 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
-    /// Inspect an existing Plystra Auth instance before connecting an Organization.
+    /// Inspect an existing EvenRel instance before connecting an Organization.
     Auth {
         #[command(subcommand)]
         command: auth::Command,
