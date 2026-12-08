@@ -405,8 +405,17 @@ async fn sqlite_account_request_challenge_capacity_is_bounded_and_reclaimed_in_b
         .execute(store.pool())
         .await
         .expect("clock");
-    sqlx::query("WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<16384) INSERT INTO account_request_challenges SELECT CAST(printf('%032d',n) AS BLOB),zeroblob(32),zeroblob(32),1,1,zeroblob(16),zeroblob(16),$1,$2 FROM rows")
-        .bind(FUTURE).bind(FUTURE+120_000).execute(store.pool()).await.expect("production challenge ceiling");
+    sqlx::query(
+        "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<16384)
+         INSERT INTO account_request_challenges
+             (attempt_digest,nonce_digest,origin_digest,kind,intent,operation_id,device_id,issued_at_ms,expires_at_ms)
+         SELECT CAST(printf('%032d',n) AS BLOB),zeroblob(32),zeroblob(32),1,1,zeroblob(16),zeroblob(16),$1,$2 FROM rows",
+    )
+    .bind(FUTURE)
+    .bind(FUTURE + 120_000)
+    .execute(store.pool())
+    .await
+    .expect("production challenge ceiling");
     sqlx::query("UPDATE account_entry_state SET challenge_rows=16384")
         .execute(store.pool())
         .await
@@ -505,8 +514,17 @@ async fn postgres_account_request_challenge_capacity_and_expiry_cleanup_are_boun
         .execute(first.pool())
         .await
         .expect("clock");
-    sqlx::query("INSERT INTO account_request_challenges SELECT convert_to(lpad(n::text,32,'0'),'UTF8'),decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex'),1,1,decode(repeat('00',16),'hex'),decode(repeat('00',16),'hex'),$1,$2 FROM generate_series(1,16384) n")
-        .bind(FUTURE).bind(FUTURE+120_000).execute(first.pool()).await.expect("production challenge ceiling");
+    sqlx::query(
+        "INSERT INTO account_request_challenges
+             (attempt_digest,nonce_digest,origin_digest,kind,intent,operation_id,device_id,issued_at_ms,expires_at_ms)
+         SELECT convert_to(lpad(n::text,32,'0'),'UTF8'),decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex'),
+             1,1,decode(repeat('00',16),'hex'),decode(repeat('00',16),'hex'),$1,$2 FROM generate_series(1,16384) n",
+    )
+    .bind(FUTURE)
+    .bind(FUTURE + 120_000)
+    .execute(first.pool())
+    .await
+    .expect("production challenge ceiling");
     sqlx::query("UPDATE account_entry_state SET challenge_rows=16384")
         .execute(first.pool())
         .await

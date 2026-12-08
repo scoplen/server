@@ -3111,6 +3111,155 @@ const HOSTED_PERSONAL_GRANTS: TableSpec = TableSpec {
     ],
 };
 
+const HOSTED_TEAM_BINDING_PROFILE: TableSpec = TableSpec {
+    name: "hosted_team_binding_profile",
+    columns: &[
+        ColumnSpec {
+            name: "singleton",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "deployment_origin",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "allocation_id",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[],
+    indexes: &[],
+};
+
+const HOSTED_TEAM_BINDING_SERVICES: TableSpec = TableSpec {
+    name: "hosted_team_binding_services",
+    columns: &[
+        ColumnSpec {
+            name: "hosting_origin",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "generation",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "credential_digest",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[],
+    indexes: &[IndexSpec {
+        name: "hosted_team_binding_services_credential",
+        columns: &["credential_digest"],
+    }],
+};
+
+const HOSTED_TEAM_BINDING_ATTEMPTS: TableSpec = TableSpec {
+    name: "hosted_team_binding_attempts",
+    columns: &[
+        ColumnSpec { name: "id", kind: LogicalType::Bytes, nullable: false, primary_key: true },
+        ColumnSpec {
+            name: "hosting_origin",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "deployment_origin",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "allocation_id",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "hosting_tenant_id",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "generation",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "expires_at_ms",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "organization_id",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "membership_id",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "account_id",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "browser_family_id",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "credential_generation",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "dpop_jkt",
+            kind: LogicalType::Text,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "redeemed_at_ms",
+            kind: LogicalType::Integer,
+            nullable: true,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[ForeignKey {
+        source_column: "hosting_origin",
+        target_table: "hosted_team_binding_services",
+        target_column: "hosting_origin",
+    }],
+    indexes: &[IndexSpec {
+        name: "hosted_team_binding_attempts_expiry",
+        columns: &["expires_at_ms"],
+    }],
+};
+
 const ACCOUNT_BROWSER_FAMILIES: TableSpec = TableSpec {
     name: "account_browser_families",
     columns: &[
@@ -5217,6 +5366,9 @@ const TABLES: &[TableSpec] = &[
     HOSTED_PERSONAL_REGISTRATION_PROFILE,
     HOSTED_PERSONAL_SERVICES,
     HOSTED_PERSONAL_GRANTS,
+    HOSTED_TEAM_BINDING_PROFILE,
+    HOSTED_TEAM_BINDING_SERVICES,
+    HOSTED_TEAM_BINDING_ATTEMPTS,
     ACCOUNT_USED_IDS,
     ACCOUNT_ID_RETENTION_GUARD,
     ACCOUNT_PASSWORD_PROBE_KEY,
@@ -5909,6 +6061,7 @@ mod tests {
             include_str!("../migrations/sqlite/20261124030000_organization_auth_device_proofs.sql"),
             include_str!("../migrations/sqlite/20261125000000_organization_auth_governance.sql"),
             include_str!("../migrations/sqlite/20261208000000_hosted_personal_registration.sql"),
+            include_str!("../migrations/sqlite/20261208010000_hosted_team_binding.sql"),
         ]
         .join("\n")
     }
@@ -5971,6 +6124,7 @@ mod tests {
             ),
             include_str!("../migrations/postgres/20261125000000_organization_auth_governance.sql"),
             include_str!("../migrations/postgres/20261208000000_hosted_personal_registration.sql"),
+            include_str!("../migrations/postgres/20261208010000_hosted_team_binding.sql"),
         ]
         .join("\n")
     }

@@ -84,6 +84,9 @@ pub enum AccountEntryEndpoint {
     OrganizationAuthDeviceProofAbandon = 64,
     OrganizationAuthGovernanceEnable = 65,
     OrganizationAuthGovernanceDisable = 66,
+    HostedTeamBindingStart = 67,
+    HostedTeamBindingRedeem = 68,
+    HostedTeamBindingApprove = 69,
 }
 
 /// Non-identifying admission result; the delay always uses the common 1..300 range.
@@ -396,6 +399,7 @@ pub struct AccountEntryCleanup {
     pub password_attempt_rows: u64,
     pub admission_capability_rows: u64,
     pub hosted_personal_grant_rows: u64,
+    pub hosted_team_binding_attempt_rows: u64,
 }
 
 pub(crate) async fn sqlite_account_entry_now(
@@ -541,13 +545,17 @@ macro_rules! account_admission_store {
                     SELECT id FROM hosted_personal_grants WHERE account_id IS NULL AND expires_at_ms <= $1
                     ORDER BY expires_at_ms LIMIT 100)")
                     .bind(now).execute(&mut *tx).await?.rows_affected();
+                let hosted_team_binding_attempt_rows=sqlx::query("DELETE FROM hosted_team_binding_attempts WHERE id IN (
+                    SELECT id FROM hosted_team_binding_attempts WHERE expires_at_ms <= $1
+                    ORDER BY expires_at_ms LIMIT 100)")
+                    .bind(now).execute(&mut *tx).await?.rows_affected();
                 let updated=sqlx::query("UPDATE account_entry_state SET rate_rows=rate_rows-$1,challenge_rows=challenge_rows-$2,last_cleanup_ms=$3 WHERE singleton=1")
                     .bind(i64::try_from(admission_rows).map_err(|_|AccountEntryStateError::Integrity)?)
                     .bind(i64::try_from(challenge_rows).map_err(|_|AccountEntryStateError::Integrity)?)
                     .bind(now).execute(&mut *tx).await?.rows_affected();
                 if updated!=1 { return Err(AccountEntryStateError::Integrity); }
                 tx.commit().await?;
-                Ok(AccountEntryCleanup { admission_rows, challenge_rows, password_attempt_rows, admission_capability_rows, hosted_personal_grant_rows })
+                Ok(AccountEntryCleanup { admission_rows, challenge_rows, password_attempt_rows, admission_capability_rows, hosted_personal_grant_rows, hosted_team_binding_attempt_rows })
             }
         }
 

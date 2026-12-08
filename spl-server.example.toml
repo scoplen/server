@@ -38,6 +38,15 @@ used_account_id_limit = 1048576
 # enabled = true
 # credential_digest = "replace-with-unpadded-base64url-sha256-of-the-raw-credential-bytes"
 
+# Optional native Organization binding for a runtime isolated to this one allocation.
+# [hosted_team]
+# allocation_id = "team-allocation-01"
+# [[hosted_team.services]]
+# hosting_origin = "https://hosting.example.test"
+# generation = 1
+# enabled = true
+# credential_digest = "replace-with-unpadded-base64url-sha256-of-the-raw-credential-bytes"
+
 [organizations]
 # Explicitly enable Account self-service team creation. Existing team discovery stays available.
 allow_creation = false

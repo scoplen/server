@@ -739,7 +739,7 @@ temporary source archive; CI and container builds use the published configuratio
 The console build emits hashed scripts, styles, WebAssembly, local font files, their redistribution
 licenses, and a bounded SHA-256 manifest in `web/console/dist`. The asset check rejects embedded
 CSS data URLs so that the build can load under the API role's CSP. The API role serves `/`, `/setup`,
-`/operator` and `/join-team` plus only manifest-listed assets,
+`/operator`, `/join-team` and `/bind-team` plus only manifest-listed assets,
 with a strict CSP, Trusted Types, no inline scripts, no-store and no-referrer policies. It loads
 verified bytes once at startup; rebuild and restart after changing the assets.
 
@@ -770,6 +770,31 @@ and serves the result at the deployment HTTPS origin. The Dockerfile builds
 delivery carries that image. CI currently runs the pnpm frontend in this repository.
 Default package adoption of the independent frontend is tracked under V11.
 [Independent build commands](https://github.com/scoplen/console/blob/main/README.md)
+
+### Hosted Team binding
+
+For an isolated Team runtime, configure `[hosted_team]` with its opaque `allocation_id`
+and one `[[hosted_team.services]]` entry per registered hosting origin. Keep each entry's
+`generation` and `enabled` state consistent across API replicas. Enable a service with
+the unpadded base64url SHA-256 digest of its 32 random credential bytes. The hosting
+service sends the original bytes as an unpadded base64url `sph_` bearer credential.
+Supply the credential through the hosting service's secret channel.
+
+Keep a disabled registration in the configuration with a higher generation and no
+`credential_digest`. Advance the generation when rotating, disabling or re-enabling
+a service. Startup rejects an omitted or stale registered entry and an attempt to
+reuse the same database for a different deployment origin or allocation. A fresh
+deployment without the profile keeps ordinary native Account and Organization flows.
+
+Select a build of the independent `scoplen/console` that implements `/bind-team` via
+`SPL_CONSOLE_ASSETS_DIR`. Start the binding in the hosting service and use its native
+Console link. Sign in with a native password Account, select the Organization you
+own, review the hosting service, tenant and allocation, then confirm. Return to the
+hosting service to complete the association. New browser sessions acquire
+`hosting:bind` when a registered service is enabled. Confirmation and redemption
+check current native Owner authority. The Attempt, approvals and receipt share the
+original five-minute expiry.
+[Binding wire contract](https://github.com/plystra/scoplen-docs/blob/main/08-control-plane-api.md#223-confirm-a-hosted-team-organization-binding-d-177)
 
 The Account team console includes an Audit view for sessions with `audit:read` and current
 `view_audit`. It offers recorded-field search, sequence paging, event details and explicit

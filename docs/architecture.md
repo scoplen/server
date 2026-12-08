@@ -41,8 +41,14 @@ The Console accepts the closed Audit `grant` kind. It removes retired
 Personal invitation/enrollment and pairing formats. Consuming these
 contracts alone grants no authority; the native Account-entry adapters mount all five endpoints.
 
-D-181 supplies the Hosted Team binding wire types. Implementing the hosted service and
-native Owner routes is tracked in the Official Global hosting acceptance.
+D-181 mounts the registered hosting service start and redemption routes and the native
+Account-browser review and approval routes. An optional profile binds one isolated
+allocation and deployment origin to registered service generations. The Account-entry
+clock serializes registry changes, attempts, receipts and expiry across API replicas.
+Approval locks the current browser family and Owner Membership and commits its
+Organization audit. Redemption rechecks the retained family, Account, Membership and
+Cedar policy and commits its deployment audit before disclosing a receipt. The receipt
+proves the selected native Organization to the separately authorizing hosting service.
 [Hosted Team binding status](https://github.com/plystra/scoplen-docs/blob/main/17-implementation-roadmap.md#official-global-hosting)
 
 Organization audit reads reuse the transaction-current Account actor, active tenant/Membership
@@ -96,7 +102,7 @@ the same asset directory. The Server owns the public API and validation and serv
 bundles on its deployment origin. [Console delivery contract](https://github.com/plystra/scoplen-docs/blob/main/12-server-architecture.md#7-web-console)
 The production build records explicit paths, byte lengths and SHA-256 hashes. Startup reads only
 bounded manifest files inside the canonical directory, validates all bytes, and holds them in
-memory. Fixed entry paths `/`, `/join-team`, `/operator` and `/setup` and listed `/assets/*` files have a strict same-origin
+memory. Fixed entry paths `/`, `/bind-team`, `/join-team`, `/operator` and `/setup` and listed `/assets/*` files have a strict same-origin
 CSP, Trusted Types, no-store, no-referrer and nosniff headers. There is no arbitrary filesystem
 fallback. A missing or invalid build disables only the console with an actionable 503; the
 API and readiness checks continue independently. Edge-only listeners have no console routes.
