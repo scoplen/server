@@ -478,7 +478,7 @@ The current CLI supports two preparation steps:
    ```
 
 2. Generate the registration fields offline from your server's public origin. Give the
-   JSON to the Auth application administrator. It specifies the exact callback, code
+   JSON to the EvenRel application administrator. It specifies the exact callback, code
    flow, S256 PKCE, `openid` scope and confidential client authentication. The application
    profile calls for private visibility, human login enabled and an empty business
    permission manifest.
