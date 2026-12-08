@@ -9,8 +9,8 @@ use scoplen_api::{
         AccountBrowserAccessToken, AccountBrowserCodecError, AccountBrowserPasswordLoginRequest,
         AccountBrowserPasswordLoginResponse, AccountBrowserPasswordOptionsRequest,
         AccountBrowserPasswordOptionsResponse, AccountBrowserRefreshResponse,
-        AccountBrowserRefreshToken, INITIAL_ACCOUNT_BROWSER_ACCESS_SCOPE,
-        account_browser_refresh_cookie,
+        AccountBrowserRefreshToken, account_browser_refresh_cookie,
+        initial_account_browser_access_scope,
     },
     auth::BrowserAuthTokenResponse,
 };
@@ -103,6 +103,10 @@ pub struct CurrentAccountBrowserSession {
 }
 
 impl CurrentAccountBrowserSession {
+    pub(crate) fn credential_generation(&self) -> u64 {
+        self.credential_generation
+    }
+
     pub(crate) fn trusted_origin(&self) -> &str {
         &self.origin
     }
@@ -366,8 +370,14 @@ macro_rules! browser_store {
                     let family=Uuid::now_v7();
                     let family_expires=now.checked_add(i64::try_from(ACCOUNT_BROWSER_FAMILY_SECONDS).map_err(|_|AccountBrowserSessionError::StorageUnavailable)?*1000).ok_or(AccountBrowserSessionError::StorageUnavailable)?;
                     let issued=issue_session(now,family_expires,true)?;
+                    let hosting_enabled: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM hosted_team_binding_profile p
+                            CROSS JOIN hosted_team_binding_services s
+                            WHERE p.singleton=1 AND p.deployment_origin=$1 AND s.credential_digest IS NOT NULL)",
+                    ).bind(origin).fetch_one(&mut *tx).await?;
+                    let scope=initial_account_browser_access_scope(hosting_enabled);
                     sqlx::query("INSERT INTO account_browser_families (family_id,account_id,credential_generation,dpop_jkt,trusted_origin,scope,created_at_ms,expires_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-                        .bind(family.as_bytes().as_slice()).bind(account.as_slice()).bind(generation.to_be_bytes().as_slice()).bind(jkt).bind(origin).bind(INITIAL_ACCOUNT_BROWSER_ACCESS_SCOPE).bind(now).bind(family_expires).execute(&mut *tx).await?;
+                        .bind(family.as_bytes().as_slice()).bind(account.as_slice()).bind(generation.to_be_bytes().as_slice()).bind(jkt).bind(origin).bind(scope.as_ref()).bind(now).bind(family_expires).execute(&mut *tx).await?;
                     Self::insert_account_browser_tokens(&mut tx,family.as_bytes(),now,&issued).await?;
                     sqlx::query("DELETE FROM account_password_attempts WHERE attempt_digest=$1").bind(digest.as_slice()).execute(&mut *tx).await?;
                     $outcome(&mut tx,endpoint,source,&[private,established],true).await?;

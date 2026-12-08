@@ -471,6 +471,12 @@ async fn prepare_api_account_entry(
         origin,
         config.hosted_personal_services()?.as_deref(),
     )
+    .await?;
+    crate::organizations::prepare_hosted_team(
+        &backend,
+        origin,
+        config.hosted_team_profile(origin)?.as_ref(),
+    )
     .await
 }
 
@@ -1035,6 +1041,7 @@ async fn run_worker_role<S: WorkerStoreBackend + 'static>(
                 removed_account_password_attempts = report.password_attempt_rows,
                 removed_account_admission_capabilities = report.admission_capability_rows,
                 removed_hosted_personal_grants = report.hosted_personal_grant_rows,
+                removed_hosted_team_binding_attempts = report.hosted_team_binding_attempt_rows,
                 "Account entry retention pass"
             );
         } else {

@@ -11,7 +11,9 @@ use scoplen_api::hosted_personal_registration::parse_hosted_personal_digest;
 use scoplen_crypto::{SecretBytes, validate_server_origin};
 use scoplen_store::{
     ObjectStorageConfig, S3ObjectStorageConfig,
-    hosted_personal_registration::HostedPersonalService, sync::SyncCardinalityLimits,
+    hosted_personal_registration::HostedPersonalService,
+    organizations::hosted_team_binding::{HostedTeamBindingProfile, HostedTeamBindingService},
+    sync::SyncCardinalityLimits,
 };
 use scoplen_sync::http::{ReadBodyLimits, WriteBodyLimits, WriteRateLimits};
 use serde::Deserialize;
@@ -43,6 +45,8 @@ pub struct Config {
     pub accounts: AccountSettings,
     /// Optional grant-required first Personal registration.
     pub hosted_personal: Option<HostedPersonalSettings>,
+    /// Optional registered services for this isolated hosted Team allocation.
+    pub hosted_team: Option<HostedTeamSettings>,
     /// Explicit deployment policy for Account self-service team creation.
     pub organizations: OrganizationSettings,
     /// Operator-controlled trust policy for optional Organization login tests.
@@ -192,8 +196,9 @@ impl Config {
                 "server.listen_port must be between 1 and 65535".into(),
             ));
         }
-        self.public_origin()?;
+        let origin = self.public_origin()?;
         self.hosted_personal_services()?;
+        self.hosted_team_profile(&origin)?;
         if self.server.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("server.data_dir must not be empty".into()));
         }
@@ -296,6 +301,41 @@ impl Config {
             });
         }
         Ok(Some(services))
+    }
+
+    pub(crate) fn hosted_team_profile(
+        &self,
+        origin: &str,
+    ) -> Result<Option<HostedTeamBindingProfile>, ConfigError> {
+        let Some(settings) = &self.hosted_team else { return Ok(None) };
+        let mut services = Vec::with_capacity(settings.services.len());
+        for item in &settings.services {
+            if item.enabled != item.credential_digest.is_some() {
+                return Err(ConfigError::Invalid(
+                    "hosted_team requires a credential digest on each enabled service only".into(),
+                ));
+            }
+            let credential_digest = item
+                .credential_digest
+                .as_ref()
+                .map(|digest| {
+                    parse_hosted_personal_digest(&digest.0).map(SecretBytes::new).map_err(|_| {
+                        ConfigError::Invalid("invalid hosted_team credential digest".into())
+                    })
+                })
+                .transpose()?;
+            services.push(HostedTeamBindingService {
+                hosting_origin: item.hosting_origin.clone(),
+                generation: item.generation,
+                credential_digest,
+            });
+        }
+        let profile =
+            HostedTeamBindingProfile { allocation_id: settings.allocation_id.clone(), services };
+        profile.validate(origin).map_err(|_| {
+            ConfigError::Invalid("invalid hosted_team allocation or service registry".into())
+        })?;
+        Ok(Some(profile))
     }
 
     /// Validate settings required by the selected roles, including the database backend.
@@ -505,12 +545,20 @@ pub struct AccountSettings {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostedPersonalSettings {
-    services: Vec<HostedPersonalServiceSettings>,
+    services: Vec<HostedServiceSettings>,
+}
+
+/// Hosted Team configuration scoped to one runtime and external allocation.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedTeamSettings {
+    allocation_id: String,
+    services: Vec<HostedServiceSettings>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HostedPersonalServiceSettings {
+struct HostedServiceSettings {
     hosting_origin: String,
     generation: i64,
     enabled: bool,

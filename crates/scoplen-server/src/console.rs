@@ -65,6 +65,7 @@ pub(crate) async fn router(directory: &Path, api_enabled: bool) -> Router {
         .route("/operator", get(entry))
         .route("/setup", get(entry))
         .route("/join-team", get(entry))
+        .route(scoplen_api::hosted_team_binding::HOSTED_TEAM_BINDING_CONSOLE_PATH, get(entry))
         .route("/assets/{name}", get(asset))
         .with_state(assets)
 }

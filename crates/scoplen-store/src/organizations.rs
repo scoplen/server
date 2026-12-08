@@ -36,6 +36,7 @@ mod auth_envelope;
 pub mod auth_governance;
 pub mod grants;
 pub mod group_policy;
+pub mod hosted_team_binding;
 pub mod inventory;
 pub mod member_link;
 mod name;

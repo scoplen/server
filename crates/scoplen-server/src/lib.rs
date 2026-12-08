@@ -44,8 +44,9 @@ mod test_support;
 
 pub use config::{
     AccountSettings, BackupSettings, Config, ConfigError, ConsoleSettings,
-    EnterpriseIdentitySettings, KmsSettings, ObjectStorageSettings, OrganizationSettings,
-    SecretValue, StorageSettings, TlsMode, TrustedIssuerSettings, TrustedServerPlaneSettings,
+    EnterpriseIdentitySettings, HostedTeamSettings, KmsSettings, ObjectStorageSettings,
+    OrganizationSettings, SecretValue, StorageSettings, TlsMode, TrustedIssuerSettings,
+    TrustedServerPlaneSettings,
 };
 pub use error::ServerError;
 pub use roles::{Role, RoleError, resolve_roles};

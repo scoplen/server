@@ -43,10 +43,13 @@ mod auth_governance;
 mod device_proof;
 mod grants;
 mod group_policy;
+mod hosted_team_binding;
 mod inventory;
 mod member_link;
 mod team;
 mod user_ca;
+
+pub(crate) use hosted_team_binding::prepare_hosted_team;
 
 #[derive(Clone)]
 struct OrganizationState {
@@ -93,6 +96,7 @@ pub(crate) fn router(
         .merge(device_proof::routes())
         .merge(inventory::routes())
         .merge(group_policy::routes())
+        .merge(hosted_team_binding::routes())
         .merge(grants::routes())
         .merge(access_requests::routes())
         .merge(user_ca::routes())

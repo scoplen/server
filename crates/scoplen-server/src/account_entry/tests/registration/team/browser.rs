@@ -745,5 +745,6 @@ mod auth_connection_atomic;
 mod auth_draft;
 mod business;
 mod grants;
+mod hosted_team_binding;
 mod scope;
 mod snippets;
