@@ -13,10 +13,10 @@ workspace = true
 cedar-policy = "=4.4.0"
 scoplen-audit = { path = "../scoplen-audit" }
 scoplen-ca = { path = "../scoplen-ca" }
-scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "9a18602c84867a521a0d6b31d1910a68fd5c046b" }
-scoplen-model = { git = "https://github.com/scoplen/proto.git", rev = "9a18602c84867a521a0d6b31d1910a68fd5c046b" }
+scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "187b6c6d78244a7f2c0b9a60b0272b9938a9943e" }
+scoplen-model = { git = "https://github.com/scoplen/proto.git", rev = "187b6c6d78244a7f2c0b9a60b0272b9938a9943e" }
 scoplen-identity = { path = "../scoplen-identity" }
-scoplen-crypto = { git = "https://github.com/scoplen/proto.git", rev = "9a18602c84867a521a0d6b31d1910a68fd5c046b" }
+scoplen-crypto = { git = "https://github.com/scoplen/proto.git", rev = "187b6c6d78244a7f2c0b9a60b0272b9938a9943e" }
 bytes.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true

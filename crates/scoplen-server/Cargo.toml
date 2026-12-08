@@ -31,9 +31,9 @@ rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "9a18602c84867a521a0d6b31d1910a68fd5c046b" }
+scoplen-api = { git = "https://github.com/scoplen/proto.git", rev = "187b6c6d78244a7f2c0b9a60b0272b9938a9943e" }
 scoplen-control = { path = "../scoplen-control" }
-scoplen-crypto = { git = "https://github.com/scoplen/proto.git", rev = "9a18602c84867a521a0d6b31d1910a68fd5c046b", features = ["portable-export"] }
+scoplen-crypto = { git = "https://github.com/scoplen/proto.git", rev = "187b6c6d78244a7f2c0b9a60b0272b9938a9943e", features = ["portable-export"] }
 scoplen-identity = { path = "../scoplen-identity" }
 scoplen-store = { path = "../scoplen-store" }
 scoplen-sync = { path = "../scoplen-sync" }
@@ -68,7 +68,7 @@ ed25519-dalek.workspace = true
 futures-util.workspace = true
 hyper = { version = "1.12.0", features = ["client", "http2"] }
 ring = "0.17.14"
-scoplen-model = { git = "https://github.com/scoplen/proto.git", rev = "9a18602c84867a521a0d6b31d1910a68fd5c046b" }
+scoplen-model = { git = "https://github.com/scoplen/proto.git", rev = "187b6c6d78244a7f2c0b9a60b0272b9938a9943e" }
 ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["ed25519", "std"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio-tungstenite = "0.26.2"

@@ -1,4 +1,4 @@
-// Source: https://raw.githubusercontent.com/scoplen/proto/9a18602c84867a521a0d6b31d1910a68fd5c046b/crates/scoplen-api/openapi/types.ts
+// Source: https://raw.githubusercontent.com/scoplen/proto/187b6c6d78244a7f2c0b9a60b0272b9938a9943e/crates/scoplen-api/openapi/types.ts
 // SPDX-License-Identifier: Apache-2.0
 // Generated from v1.yaml by the Scoplen OpenAPI generator.
 
@@ -158,6 +158,11 @@ export interface components {
     AccountDeviceStatements: AccountDeviceStatements;
     AccountRequestChallengeRequest: AccountRequestChallengeRequest;
     AccountRequestChallengeResponse: AccountRequestChallengeResponse;
+    HostedPersonalGrantStart: HostedPersonalGrantStart;
+    HostedPersonalGrant: HostedPersonalGrant;
+    HostedPersonalReceipt: HostedPersonalReceipt;
+    HostedRegistrationChallengeRequest: HostedRegistrationChallengeRequest;
+    HostedPersonalGrantNotFoundProblem: HostedPersonalGrantNotFoundProblem;
     AccountPasswordOptionsRequest: AccountPasswordOptionsRequest;
     AccountPasswordOptionsResponse: AccountPasswordOptionsResponse;
     AccountPasswordLoginRequest: AccountPasswordLoginRequest;
@@ -399,6 +404,41 @@ export interface HostedTeamBindingReceipt extends HostedTeamBindingContext {
   redeemed_at: string;
 }
 // END GENERATED OrganizationMemberLink
+
+// BEGIN GENERATED HostedPersonalRegistration
+export interface HostedPersonalGrantStart {
+  id: string;
+  hosting_tenant_id: string;
+  allocation_id: string;
+  grant_digest: string;
+}
+export interface HostedPersonalGrantContext {
+  id: string;
+  hosting_origin: string;
+  deployment_origin: string;
+  hosting_tenant_id: string;
+  allocation_id: string;
+}
+export interface HostedPersonalGrant extends HostedPersonalGrantContext {
+  expires_at: string;
+}
+export interface HostedPersonalReceipt extends HostedPersonalGrant {
+  account_id: string;
+  registered_at: string;
+}
+export interface HostedRegistrationChallengeRequest {
+  grant_id: string;
+  grant_secret: string;
+  operation_id: string;
+  device_id: string;
+}
+export type HostedPersonalGrantNotFoundProblem = ProblemDetails & {
+  status: 404;
+  code: "hosting.grant_not_found";
+  changed: false;
+  retryable: false;
+};
+// END GENERATED HostedPersonalRegistration
 // BEGIN GENERATED AccessRequests
 export interface AccessRequestFields { host: string; remote_user: string; duration_seconds: number; reason: string; }
 export interface AccessRequestCheckRequest { data: AccessRequestFields; }
