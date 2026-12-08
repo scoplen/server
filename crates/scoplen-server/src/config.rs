@@ -7,8 +7,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use scoplen_crypto::validate_server_origin;
-use scoplen_store::{ObjectStorageConfig, S3ObjectStorageConfig, sync::SyncCardinalityLimits};
+use scoplen_api::hosted_personal_registration::parse_hosted_personal_digest;
+use scoplen_crypto::{SecretBytes, validate_server_origin};
+use scoplen_store::{
+    ObjectStorageConfig, S3ObjectStorageConfig,
+    hosted_personal_registration::HostedPersonalService, sync::SyncCardinalityLimits,
+};
 use scoplen_sync::http::{ReadBodyLimits, WriteBodyLimits, WriteRateLimits};
 use serde::Deserialize;
 use thiserror::Error;
@@ -37,6 +41,8 @@ pub struct Config {
     pub sync: SyncSettings,
     /// Native Account registration and deployment-lifetime identity retention.
     pub accounts: AccountSettings,
+    /// Optional grant-required first Personal registration.
+    pub hosted_personal: Option<HostedPersonalSettings>,
     /// Explicit deployment policy for Account self-service team creation.
     pub organizations: OrganizationSettings,
     /// Operator-controlled trust policy for optional Organization login tests.
@@ -187,6 +193,7 @@ impl Config {
             ));
         }
         self.public_origin()?;
+        self.hosted_personal_services()?;
         if self.server.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("server.data_dir must not be empty".into()));
         }
@@ -239,6 +246,56 @@ impl Config {
                 .map_err(|error| ConfigError::Invalid(error.to_string()))?;
         }
         Ok(())
+    }
+
+    pub(crate) fn hosted_personal_services(
+        &self,
+    ) -> Result<Option<Vec<HostedPersonalService>>, ConfigError> {
+        let Some(profile) = self.hosted_personal.as_ref() else {
+            return Ok(None);
+        };
+        if profile.services.is_empty() {
+            return Err(ConfigError::Invalid(
+                "hosted_personal requires at least one service".into(),
+            ));
+        }
+        let mut origins = std::collections::HashSet::new();
+        let mut digests = std::collections::HashSet::new();
+        let mut services = Vec::with_capacity(profile.services.len());
+        for item in &profile.services {
+            if item.hosting_origin.len() > 253
+                || !url::Url::parse(&item.hosting_origin).is_ok_and(|value| {
+                    value.scheme() == "https"
+                        && value.origin().ascii_serialization() == item.hosting_origin
+                })
+                || !origins.insert(item.hosting_origin.as_str())
+                || item.generation <= 0
+                || item.enabled != item.credential_digest.is_some()
+            {
+                return Err(ConfigError::Invalid(
+                    "invalid hosted_personal service configuration".into(),
+                ));
+            }
+            let credential_digest = if let Some(digest) = &item.credential_digest {
+                let digest = parse_hosted_personal_digest(&digest.0).map_err(|_| {
+                    ConfigError::Invalid("invalid hosted_personal credential digest".into())
+                })?;
+                if !digests.insert(digest) {
+                    return Err(ConfigError::Invalid(
+                        "duplicate hosted_personal credential digest".into(),
+                    ));
+                }
+                Some(SecretBytes::new(digest))
+            } else {
+                None
+            };
+            services.push(HostedPersonalService {
+                hosting_origin: item.hosting_origin.clone(),
+                generation: item.generation,
+                credential_digest,
+            });
+        }
+        Ok(Some(services))
     }
 
     /// Validate settings required by the selected roles, including the database backend.
@@ -442,6 +499,22 @@ pub struct AccountSettings {
     pub registration_enabled: bool,
     /// Deployment-lifetime Account-id digest capacity, equal on every API replica.
     pub used_account_id_limit: u64,
+}
+
+/// Optional first Account registration policy for a shared native deployment.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedPersonalSettings {
+    services: Vec<HostedPersonalServiceSettings>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostedPersonalServiceSettings {
+    hosting_origin: String,
+    generation: i64,
+    enabled: bool,
+    credential_digest: Option<SecretValue>,
 }
 
 impl Default for AccountSettings {

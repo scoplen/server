@@ -26,6 +26,10 @@ use crate::{
     account_operation_receipts::{self, AccountOperationReceipt, ReceiptError},
     account_request_challenges::{self, AccountRequestChallengeOutcome},
     account_used_ids::AccountIdRetentionError,
+    hosted_personal_registration::{
+        HostedPersonalRegistrationError, consume_postgres_hosted_native_grant,
+        consume_sqlite_hosted_native_grant,
+    },
 };
 
 /// Complete preflighted JSON, disclosed only after this transaction's confirmed commit.
@@ -119,7 +123,7 @@ impl From<AccountRegistrationError> for Failure {
 
 enum Pending {
     Denied(AccountRegistrationError),
-    Created(Vec<u8>),
+    Created(Vec<u8>, Option<i64>),
     Confirmed(Vec<u8>),
 }
 
@@ -156,7 +160,7 @@ fn matches_receipt(
 
 macro_rules! registration {
     ($store:ty,$db:ty,$begin:ident,$execute:ident,$failure:ident,$prepare:ident,$read:path,$fresh:path,$receipt:path,
-     $now:path,$claim:path,$finish:path,$admit:path,$outcome:path,$create:path,$append:path) => {
+     $now:path,$claim:path,$finish:path,$admit:path,$outcome:path,$create:path,$append:path,$consume:path) => {
         impl $store {
             /// Execute one strictly decoded submit or explicit receipt-only confirmation.
             /// Source/HTTP metadata/concurrency admission belongs to the native HTTP adapter.
@@ -332,7 +336,15 @@ macro_rules! registration {
             let pending = if claim.bindings_match() && claim.nonce_matches() {
                 tokio::time::timeout_at(
                     deadline,
-                    $prepare(&mut tx, origin, ceiling, &request, &payload, &mut private),
+                    $prepare(
+                        &mut tx,
+                        origin,
+                        ceiling,
+                        &request,
+                        &payload,
+                        &mut private,
+                        claim.hosted_personal_grant(),
+                    ),
                 )
                 .await
                 .unwrap_or(Err(AccountRegistrationError::StorageUnavailable))
@@ -347,7 +359,7 @@ macro_rules! registration {
                 }
             };
             let outcome = match &pending {
-                Pending::Created(_) => AccountRequestChallengeOutcome::Committed,
+                Pending::Created(..) => AccountRequestChallengeOutcome::Committed,
                 Pending::Confirmed(_) => AccountRequestChallengeOutcome::TerminalConfirmation,
                 Pending::Denied(_) => AccountRequestChallengeOutcome::Denied,
             };
@@ -357,13 +369,19 @@ macro_rules! registration {
                         $outcome(&mut tx, AccountEntryEndpoint::Register, source, &private, false)
                             .await?
                     }
-                    Pending::Created(_) | Pending::Confirmed(_) => {
+                    Pending::Created(..) | Pending::Confirmed(_) => {
                         $outcome(&mut tx, AccountEntryEndpoint::Register, source, &private, true)
                             .await?
                     }
                     Pending::Denied(_) => (),
                 }
-                $finish(&mut tx, claim, outcome).await
+                let now = $finish(&mut tx, claim, outcome).await?;
+                if let Pending::Created(_, Some(expires_at)) = &pending {
+                    if now >= *expires_at {
+                        return Err(AccountEntryStateError::ChallengeExpired);
+                    }
+                }
+                Ok(now)
             })
             .await
             .unwrap_or(Err(AccountEntryStateError::Storage));
@@ -385,7 +403,7 @@ macro_rules! registration {
             // This is the only business COMMIT. Never infer its outcome through a later read.
             if tx.commit().await.is_err() {
                 return Err(Failure {
-                    error: if matches!(pending, Pending::Created(_)) {
+                    error: if matches!(pending, Pending::Created(..)) {
                         AccountRegistrationError::CommitOutcomeUnknown
                     } else {
                         AccountRegistrationError::StorageUnavailable
@@ -394,7 +412,7 @@ macro_rules! registration {
                 });
             }
             match pending {
-                Pending::Created(bytes) => Ok(AccountRegistrationResult::Created(bytes)),
+                Pending::Created(bytes, _) => Ok(AccountRegistrationResult::Created(bytes)),
                 Pending::Confirmed(bytes) => Ok(AccountRegistrationResult::Confirmed(bytes)),
                 Pending::Denied(error) => Err(Failure { error, audited: true }),
             }
@@ -407,6 +425,7 @@ macro_rules! registration {
             request: &AccountRegistrationRequest,
             payload: &AccountRegistrationPayload,
             private: &mut Vec<AccountEntryPrivateBucket<'static>>,
+            hosted_grant: Option<uuid::Uuid>,
         ) -> Result<Pending, AccountRegistrationError> {
             let Ok(digest) = request.verify_proof(origin) else {
                 return Ok(Pending::Denied(AccountRegistrationError::AuthenticationRequired));
@@ -442,6 +461,19 @@ macro_rules! registration {
             // including PostgreSQL's transaction-aborting unique violations.
             let mut business = tx.begin().await?;
             let staged = async {
+                let now = $now(&mut business).await?;
+                let hosted_expiry =
+                    $consume(&mut business, origin, hosted_grant, payload.account_id, now)
+                        .await
+                        .map_err(|error| match error {
+                            HostedPersonalRegistrationError::AuthenticationRequired => {
+                                AccountRegistrationError::AuthenticationRequired
+                            }
+                            HostedPersonalRegistrationError::PolicyDenied => {
+                                AccountRegistrationError::PolicyDenied
+                            }
+                            _ => AccountRegistrationError::StorageUnavailable,
+                        })?;
                 let exists: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM account_operation_receipts WHERE operation_id=$1",
                 )
@@ -452,8 +484,8 @@ macro_rules! registration {
                     return Err(AccountRegistrationError::RegistrationDenied);
                 }
                 $fresh(&mut business, payload.device_id, &(signing, kem)).await?;
-                let now = $now(&mut business).await?;
-                $create(&mut business, origin, ceiling, payload, now)
+                let create_now = $now(&mut business).await?;
+                $create(&mut business, origin, ceiling, payload, create_now)
                     .await
                     .map_err(|error| bootstrap_error(&error))?;
                 let receipt_now = $now(&mut business).await?;
@@ -465,18 +497,20 @@ macro_rules! registration {
                     receipt_now,
                 )
                 .await?;
-                Ok(())
+                Ok(hosted_expiry)
             }
             .await;
             match staged {
-                Ok(()) => {
+                Ok(hosted_expiry) => {
                     business.commit().await?;
-                    Ok(Pending::Created(response))
+                    Ok(Pending::Created(response, hosted_expiry))
                 }
                 Err(error) => {
                     business.rollback().await?;
                     match error {
-                        AccountRegistrationError::RegistrationDenied
+                        AccountRegistrationError::AuthenticationRequired
+                        | AccountRegistrationError::PolicyDenied
+                        | AccountRegistrationError::RegistrationDenied
                         | AccountRegistrationError::QuotaExceeded => Ok(Pending::Denied(error)),
                         _ => Err(error),
                     }
@@ -519,7 +553,8 @@ registration!(
     account_entry_admission::admit_sqlite_account_entry_private_in_transaction,
     account_entry_admission::sqlite_account_entry_outcome_in_transaction,
     account_bootstrap::create_sqlite_password_account_in_transaction,
-    crate::append_deployment_audit_event_in_transaction
+    crate::append_deployment_audit_event_in_transaction,
+    consume_sqlite_hosted_native_grant
 );
 registration!(
     PostgresStore,
@@ -537,5 +572,6 @@ registration!(
     account_entry_admission::admit_postgres_account_entry_private_in_transaction,
     account_entry_admission::postgres_account_entry_outcome_in_transaction,
     account_bootstrap::create_postgres_password_account_in_transaction,
-    crate::append_deployment_audit_event_in_postgres_transaction
+    crate::append_deployment_audit_event_in_postgres_transaction,
+    consume_postgres_hosted_native_grant
 );

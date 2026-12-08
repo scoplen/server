@@ -602,3 +602,29 @@ an incorrect KMS key or corrupt probe prevents API preparation without silent re
 Closing registration affects only new submits, while exact confirmation and existing authentication
 retain their independent authority. Ninety-percent and exhausted capacity emit only aggregate
 warnings; exhaustion does not disable existing access or exact confirmation.
+
+## Hosted Personal registration
+
+On a deployment reserved for grant-required Personal registrations, enable
+`accounts.registration_enabled` and configure `[[hosted_personal.services]]` in
+the server TOML. Use the exact canonical HTTPS hosting origin, a positive
+`generation`, and `enabled = true`. Set `credential_digest` to the unpadded
+base64url SHA-256 digest of the raw 32 bytes in the service's dedicated `spr_`
+credential. Keep that credential in the registered service's secret store.
+Use the same registry and native public HTTPS origin on every API replica.
+
+Keep each registered origin in the configuration. To rotate its credential,
+increment the generation and supply the new digest. To disable it, increment
+the generation, set `enabled = false`, and omit the digest. Startup rejects
+stale generations, incomplete registries and changes to the retained native
+origin. A rotation invalidates unconsumed grants. The current credential can
+still confirm a committed receipt for that service. Run the Worker role so
+expired unused grants are retired in bounded batches.
+
+The native client presents the grant secret to the hosted registration challenge
+endpoint. The hosting service calls the D-182 issue, read and cancel endpoints
+under its dedicated credential. Scoplen links the grant to a native registration
+challenge and stores the service receipt with the original registration
+transaction. Existing Accounts use their native password and Device admission
+on every new device.
+[D-182 API contract](https://github.com/plystra/scoplen-docs/blob/main/08-control-plane-api.md#224-authorize-first-personal-account-registration-d-182)

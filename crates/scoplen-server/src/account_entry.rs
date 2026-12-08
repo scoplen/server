@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 
 mod admission;
 mod browser;
+mod hosted_personal;
 mod password;
 mod password_change;
 
@@ -46,6 +47,7 @@ use crate::{
     AccountSettings, ServerError,
     device_auth::{AuthBackend, header_count, json_body, response},
 };
+pub(crate) use hosted_personal::prepare_hosted_personal;
 
 pub(crate) async fn prepare(
     backend: &AuthBackend,
@@ -116,6 +118,7 @@ fn routes() -> Router<Arc<EntryState>> {
             post(register).fallback(registration_method_denied),
         )
         .merge(admission::routes())
+        .merge(hosted_personal::routes())
         .merge(password_change::routes())
         .merge(password::routes())
         .merge(browser::routes())
@@ -231,10 +234,12 @@ enum Failure {
     Storage,
     Authentication,
     RegistrationDenied,
+    HostedGrantNotFound,
     AdmissionConflict,
     Quota,
     Policy,
     CommitUnknown,
+    HostedGrantCommitUnknown,
 }
 
 impl Failure {
@@ -245,9 +250,12 @@ impl Failure {
             }
             Self::Origin | Self::Policy => AccountEntryFailureReason::OriginDenied,
             Self::Rate(_) => AccountEntryFailureReason::RateLimited,
-            Self::Storage | Self::CommitUnknown => AccountEntryFailureReason::StorageUnavailable,
+            Self::Storage | Self::CommitUnknown | Self::HostedGrantCommitUnknown => {
+                AccountEntryFailureReason::StorageUnavailable
+            }
             Self::Authentication
             | Self::RegistrationDenied
+            | Self::HostedGrantNotFound
             | Self::AdmissionConflict
             | Self::Quota => AccountEntryFailureReason::AuthenticationDenied,
         }
@@ -291,7 +299,7 @@ impl Failure {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "auth.invalid_request",
                 "Account method not allowed",
-                "Use POST for this native Account endpoint.",
+                "Use the documented method for this endpoint.",
                 false,
             ),
             Self::Rate(_) => (
@@ -322,6 +330,13 @@ impl Failure {
                 "The registration cannot create a new Account. Retain any unresolved original operation.",
                 false,
             ),
+            Self::HostedGrantNotFound => (
+                StatusCode::NOT_FOUND,
+                "hosting.grant_not_found",
+                "Registration grant unavailable",
+                "Check the original grant identifier and service scope.",
+                false,
+            ),
             Self::AdmissionConflict => (
                 StatusCode::CONFLICT,
                 "auth.admission_conflict",
@@ -350,6 +365,13 @@ impl Failure {
                 "Retain the original operation and keys. Explicitly confirm that operation with a fresh challenge before continuing.",
                 false,
             ),
+            Self::HostedGrantCommitUnknown => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth.commit_outcome_unknown",
+                "Registration grant result unconfirmed",
+                "Check the original grant before retrying with the same identifier and inputs.",
+                false,
+            ),
         };
         let problem = ProblemDetails::new(
             ErrorCode::new(code).expect("registered Account error"),
@@ -357,7 +379,7 @@ impl Failure {
             title,
             detail,
             id,
-            matches!(self, Self::CommitUnknown),
+            matches!(self, Self::CommitUnknown | Self::HostedGrantCommitUnknown),
             retryable,
         )
         .expect("bounded Account problem");

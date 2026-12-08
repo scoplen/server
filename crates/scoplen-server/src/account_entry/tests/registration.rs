@@ -16,6 +16,7 @@ const REGISTER: &str = "/api/v1/auth/accounts/register";
 const JSON: &[(&str, &str)] = &[("Content-Type", "application/json")];
 
 mod admission;
+mod hosted_personal;
 mod password_change;
 mod team;
 
@@ -93,6 +94,14 @@ impl Registration {
         assert_eq!(reply.status, 200);
         reply.private();
         let challenge = AccountRequestChallengeResponse::from_json(&reply.body).expect("challenge");
+        self.sign_request(intent, challenge)
+    }
+
+    fn sign_request(
+        &self,
+        intent: AccountRequestIntent,
+        challenge: AccountRequestChallengeResponse,
+    ) -> AccountRegistrationRequest {
         let payload = self.payload.to_cbor().expect("stable payload");
         let input = AccountRequestSignatureInput::new(AccountRequestKind::Register, &payload)
             .expect("Account signature input");

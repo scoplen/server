@@ -27,7 +27,10 @@ use super::*;
 
 const ADMIT: &str = "/api/v1/auth/accounts/device-admissions";
 
-async fn serve_api(backend: AuthBackend, directory: &Path) -> (SocketAddr, JoinHandle<()>) {
+pub(super) async fn serve_api(
+    backend: AuthBackend,
+    directory: &Path,
+) -> (SocketAddr, JoinHandle<()>) {
     let kms = test_kms();
     prepare(&backend, kms.as_ref(), settings(true)).await.expect("production entry startup");
     let database = match backend {
@@ -225,7 +228,7 @@ fn admission_committed(reply: &Reply, request: &AccountDeviceAdmissionRequest, s
     }
 }
 
-async fn protected(
+pub(super) async fn protected(
     address: SocketAddr,
     method: &str,
     path: &str,

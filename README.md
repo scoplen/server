@@ -155,6 +155,13 @@ state before listener admission; worker/edge-only processes do not initialize Ac
 Capacity warnings contain fixed classes and aggregate counts only. Exhaustion blocks new
 registrations while existing authentication/sync and confirmation retain their own checks.
 
+A shared deployment can opt in to first Account registration using a one-use grant from a
+registered hosting service. Scoplen checks the service credential's current generation when
+issuing a grant and again when the client obtains and uses its registration challenge. Creating
+the Account, first Device and Personal vault consumes the grant and records both receipts in one
+transaction. An existing Account signs in and admits a new Device using native credentials, even
+while the hosting service is unavailable. See the [deployment configuration](docs/architecture.md#hosted-personal-registration).
+
 Durable password options and login coordinators strictly decode published requests, read the
 already initialized probe key, and commit transient state and mandatory audits together.
 Options retain the attempt/origin digests plus canonical username/profile/salt bindings for two

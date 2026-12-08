@@ -2970,12 +2970,145 @@ const ACCOUNT_REQUEST_CHALLENGES: TableSpec = TableSpec {
             nullable: false,
             primary_key: false,
         },
+        ColumnSpec {
+            name: "hosted_personal_grant_id",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
     ],
     foreign_keys: &[],
     indexes: &[IndexSpec {
         name: "account_request_challenges_expiry",
         columns: &["expires_at_ms"],
     }],
+};
+
+const HOSTED_PERSONAL_REGISTRATION_PROFILE: TableSpec = TableSpec {
+    name: "hosted_personal_registration_profile",
+    columns: &[
+        ColumnSpec {
+            name: "singleton",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "deployment_origin",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[],
+    indexes: &[],
+};
+
+const HOSTED_PERSONAL_SERVICES: TableSpec = TableSpec {
+    name: "hosted_personal_services",
+    columns: &[
+        ColumnSpec {
+            name: "hosting_origin",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: true,
+        },
+        ColumnSpec {
+            name: "generation",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "credential_digest",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[],
+    indexes: &[IndexSpec {
+        name: "hosted_personal_services_credential",
+        columns: &["credential_digest"],
+    }],
+};
+
+const HOSTED_PERSONAL_GRANTS: TableSpec = TableSpec {
+    name: "hosted_personal_grants",
+    columns: &[
+        ColumnSpec { name: "id", kind: LogicalType::Bytes, nullable: false, primary_key: true },
+        ColumnSpec {
+            name: "hosting_origin",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "hosting_tenant_id",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "allocation_id",
+            kind: LogicalType::Text,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "generation",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "grant_digest",
+            kind: LogicalType::Bytes,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "expires_at_ms",
+            kind: LogicalType::Integer,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "canceled",
+            kind: LogicalType::Boolean,
+            nullable: false,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "account_id",
+            kind: LogicalType::Bytes,
+            nullable: true,
+            primary_key: false,
+        },
+        ColumnSpec {
+            name: "registered_at_ms",
+            kind: LogicalType::Integer,
+            nullable: true,
+            primary_key: false,
+        },
+    ],
+    foreign_keys: &[ForeignKey {
+        source_column: "hosting_origin",
+        target_table: "hosted_personal_services",
+        target_column: "hosting_origin",
+    }],
+    indexes: &[
+        IndexSpec {
+            name: "hosted_personal_grants_allocation",
+            columns: &["hosting_origin", "allocation_id"],
+        },
+        IndexSpec { name: "hosted_personal_grants_expiry", columns: &["expires_at_ms"] },
+        IndexSpec { name: "hosted_personal_grants_digest", columns: &["grant_digest"] },
+        IndexSpec {
+            name: "hosted_personal_grants_receipt",
+            columns: &["hosting_origin", "allocation_id"],
+        },
+    ],
 };
 
 const ACCOUNT_BROWSER_FAMILIES: TableSpec = TableSpec {
@@ -5081,6 +5214,9 @@ const TABLES: &[TableSpec] = &[
     ACCOUNT_ENTRY_STATE,
     ACCOUNT_ENTRY_ADMISSION,
     ACCOUNT_REQUEST_CHALLENGES,
+    HOSTED_PERSONAL_REGISTRATION_PROFILE,
+    HOSTED_PERSONAL_SERVICES,
+    HOSTED_PERSONAL_GRANTS,
     ACCOUNT_USED_IDS,
     ACCOUNT_ID_RETENTION_GUARD,
     ACCOUNT_PASSWORD_PROBE_KEY,
@@ -5170,7 +5306,8 @@ fn sqlite_kind(table: &str, column: &str, declared: &str) -> Result<LogicalType,
         | ("identity_accounts", "password_owned", "INTEGER")
         | ("sync_objects" | "sync_object_versions", "tombstone", "INTEGER")
         | ("sync_vaults", "rotation_pending", "INTEGER")
-        | ("account_id_retention_guard", "maintenance", "INTEGER") => Ok(LogicalType::Boolean),
+        | ("account_id_retention_guard", "maintenance", "INTEGER")
+        | ("hosted_personal_grants", "canceled", "INTEGER") => Ok(LogicalType::Boolean),
         (_, _, "BLOB") => Ok(LogicalType::Bytes),
         (_, _, "TEXT") => Ok(LogicalType::Text),
         (_, _, "INTEGER") => Ok(LogicalType::Integer),
@@ -5185,7 +5322,8 @@ fn postgres_kind(table: &str, column: &str, declared: &str) -> Result<LogicalTyp
         | ("identity_accounts", "password_owned", "boolean")
         | ("sync_objects" | "sync_object_versions", "tombstone", "boolean")
         | ("sync_vaults", "rotation_pending", "boolean")
-        | ("account_id_retention_guard", "maintenance", "boolean") => Ok(LogicalType::Boolean),
+        | ("account_id_retention_guard", "maintenance", "boolean")
+        | ("hosted_personal_grants", "canceled", "boolean") => Ok(LogicalType::Boolean),
         (_, _, "bytea") => Ok(LogicalType::Bytes),
         (_, _, "text") => Ok(LogicalType::Text),
         (_, _, "bigint") => Ok(LogicalType::Integer),
@@ -5770,6 +5908,7 @@ mod tests {
             include_str!("../migrations/sqlite/20261124020000_shared_object_author_evidence.sql"),
             include_str!("../migrations/sqlite/20261124030000_organization_auth_device_proofs.sql"),
             include_str!("../migrations/sqlite/20261125000000_organization_auth_governance.sql"),
+            include_str!("../migrations/sqlite/20261208000000_hosted_personal_registration.sql"),
         ]
         .join("\n")
     }
@@ -5831,6 +5970,7 @@ mod tests {
                 "../migrations/postgres/20261124030000_organization_auth_device_proofs.sql"
             ),
             include_str!("../migrations/postgres/20261125000000_organization_auth_governance.sql"),
+            include_str!("../migrations/postgres/20261208000000_hosted_personal_registration.sql"),
         ]
         .join("\n")
     }

@@ -413,15 +413,12 @@ async fn prepare_roles_guarded(
         )?);
         let setup_link = if roles.contains(&Role::Api) {
             initialize_user_ca_krls(store.as_ref(), postgres_store.as_ref()).await?;
-            let backend = match (&store, &postgres_store) {
-                (Some(store), _) => device_auth::AuthBackend::Sqlite(Arc::new(store.clone())),
-                (_, Some(store)) => device_auth::AuthBackend::Postgres(Arc::new(store.clone())),
-                _ => return Err(ServerError::MissingStore),
-            };
-            crate::account_entry::prepare(
-                &backend,
+            prepare_api_account_entry(
+                &config,
+                &origin,
                 key_management.as_ref().ok_or(ServerError::MissingStore)?,
-                config.accounts,
+                store.as_ref(),
+                postgres_store.as_ref(),
             )
             .await?;
             if let Some(store) = &store {
@@ -454,6 +451,27 @@ async fn prepare_roles_guarded(
         }
     }
     prepared
+}
+
+async fn prepare_api_account_entry(
+    config: &Config,
+    origin: &str,
+    kms: &LocalKeyFile,
+    sqlite: Option<&SqliteStore>,
+    postgres: Option<&PostgresStore>,
+) -> Result<(), ServerError> {
+    let backend = match (sqlite, postgres) {
+        (Some(store), _) => device_auth::AuthBackend::Sqlite(Arc::new(store.clone())),
+        (_, Some(store)) => device_auth::AuthBackend::Postgres(Arc::new(store.clone())),
+        _ => return Err(ServerError::MissingStore),
+    };
+    crate::account_entry::prepare(&backend, kms, config.accounts).await?;
+    crate::account_entry::prepare_hosted_personal(
+        &backend,
+        origin,
+        config.hosted_personal_services()?.as_deref(),
+    )
+    .await
 }
 
 /// Run the requested roles until Ctrl-C using role-specific startup resources.
@@ -1016,6 +1034,7 @@ async fn run_worker_role<S: WorkerStoreBackend + 'static>(
                 removed_account_challenges = report.challenge_rows,
                 removed_account_password_attempts = report.password_attempt_rows,
                 removed_account_admission_capabilities = report.admission_capability_rows,
+                removed_hosted_personal_grants = report.hosted_personal_grant_rows,
                 "Account entry retention pass"
             );
         } else {

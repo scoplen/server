@@ -24,6 +24,7 @@ pub mod audit;
 pub mod deployment_audit;
 pub mod device_authentication;
 pub mod device_token_keys;
+pub mod hosted_personal_registration;
 pub mod jobs;
 pub mod kms;
 pub mod object_storage;

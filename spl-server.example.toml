@@ -31,6 +31,13 @@ registration_enabled = true
 # Deployment-lifetime capacity; startup must match its already admitted durable value.
 used_account_id_limit = 1048576
 
+# Optional first Account registration grants from an explicitly registered hosting service.
+# [[hosted_personal.services]]
+# hosting_origin = "https://hosting.example.test"
+# generation = 1
+# enabled = true
+# credential_digest = "replace-with-unpadded-base64url-sha256-of-the-raw-credential-bytes"
+
 [organizations]
 # Explicitly enable Account self-service team creation. Existing team discovery stays available.
 allow_creation = false

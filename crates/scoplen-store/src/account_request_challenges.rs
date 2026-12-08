@@ -7,9 +7,11 @@ use scoplen_api::account_admission::{
     ACCOUNT_ATTEMPT_LIFETIME_MS, AccountRequestChallengeRequest, AccountRequestChallengeResponse,
     AccountRequestIntent, AccountRequestKind,
 };
+use scoplen_api::hosted_personal_registration::HostedRegistrationChallengeRequest;
 use scoplen_crypto::{DpopTarget, SecretBytes};
 use sha2::{Digest as _, Sha256};
 use sqlx::{Postgres, Row, Sqlite, Transaction};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -22,6 +24,10 @@ use crate::{
         audit_postgres_account_entry_failure_in_transaction,
         audit_sqlite_account_entry_failure_in_transaction, postgres_account_entry_now,
         sqlite_account_entry_now, valid_id,
+    },
+    hosted_personal_registration::{
+        HostedPersonalRegistrationError, check_postgres_hosted_native_grant,
+        check_sqlite_hosted_native_grant,
     },
 };
 
@@ -37,11 +43,16 @@ pub struct ClaimedAccountRequestChallenge {
     expires_at_ms: i64,
     nonce_matches: bool,
     bindings_match: bool,
+    hosted_personal_grant: Option<Uuid>,
 }
 
 impl ClaimedAccountRequestChallenge {
     pub(crate) fn expires_at_ms(&self) -> i64 {
         self.expires_at_ms
+    }
+
+    pub(crate) fn hosted_personal_grant(&self) -> Option<Uuid> {
+        self.hosted_personal_grant
     }
 
     /// Compare the supplied nonce with the retained digest before verifying possession.
@@ -109,7 +120,7 @@ async fn postgres_begin(store: &PostgresStore) -> Result<Transaction<'_, Postgre
 }
 
 macro_rules! challenge_store {
-    ($store:ty,$db:ty,$begin:expr,$now:ident,$admit:ident,$audit:ident,$claim:ident,$finish:ident,$append:path) => {
+    ($store:ty,$db:ty,$begin:expr,$now:ident,$admit:ident,$audit:ident,$claim:ident,$finish:ident,$append:path,$hosted:path) => {
         impl $store {
             /// Issue an independent random attempt and nonce after source admission by HTTP.
             /// Charges decoded Device debt, without querying identity existence. Capacity,
@@ -118,6 +129,25 @@ macro_rules! challenge_store {
             /// A rate denial is audited before returning; uncertain writes disclose no secret.
             pub async fn issue_account_request_challenge(&self,source:IpAddr,trusted_origin:&str,
                 request:&AccountRequestChallengeRequest)->Result<AccountRequestChallengeResponse,AccountEntryStateError> {
+                self.issue_request_challenge(source, trusted_origin, request, None).await?
+                    .ok_or(AccountEntryStateError::Integrity)
+            }
+
+            /// Validate a D-182 grant in the transaction that links it to a native challenge.
+            ///
+            /// # Errors
+            /// Rate or storage errors retain the normal request-challenge semantics.
+            /// An invalid grant returns no challenge after mandatory denial audit.
+            pub async fn issue_hosted_registration_challenge(
+                &self,source:IpAddr,trusted_origin:&str,request:&HostedRegistrationChallengeRequest,
+            )->Result<Option<AccountRequestChallengeResponse>,AccountEntryStateError> {
+                self.issue_request_challenge(source, trusted_origin, &request.native_request(), Some(request)).await
+            }
+
+            async fn issue_request_challenge(
+                &self,source:IpAddr,trusted_origin:&str,request:&AccountRequestChallengeRequest,
+                hosted:Option<&HostedRegistrationChallengeRequest>,
+            )->Result<Option<AccountRequestChallengeResponse>,AccountEntryStateError>{
                 let (origin,kind,intent)=binding(trusted_origin,request)?;
                 let mut tx=$begin(self).await?;
                 let decision=$admit(&mut tx,AccountEntryEndpoint::RequestChallenge,
@@ -135,28 +165,61 @@ macro_rules! challenge_store {
                     tx.commit().await?;
                     return Err(AccountEntryStateError::RateLimited(wait));
                 }
+                let now=$now(&mut tx).await?;
+                let grant_expiry = if let Some(hosted) = hosted {
+                    match $hosted(&mut tx, trusted_origin, hosted, now).await {
+                        Ok(expires_at) => Some(expires_at),
+                        Err(HostedPersonalRegistrationError::AuthenticationRequired) => {
+                            $audit(&mut tx,AccountEntryEndpoint::RequestChallenge,source,
+                                AccountEntryFailureReason::AuthenticationDenied,
+                                &[AccountEntryPrivateBucket::DecodedDevice(request.device_id)]).await?;
+                            tx.commit().await?;
+                            return Ok(None);
+                        }
+                        Err(_) => return Err(AccountEntryStateError::Storage),
+                    }
+                } else {
+                    None
+                };
                 let mut attempt=Zeroizing::new([0;32]);
                 let mut nonce=Zeroizing::new([0;32]);
                 // Independent entropy draws, with no use of Account ids or other credentials.
                 getrandom::fill(&mut *attempt).map_err(|_|AccountEntryStateError::Entropy)?;
                 getrandom::fill(&mut *nonce).map_err(|_|AccountEntryStateError::Entropy)?;
-                let now=$now(&mut tx).await?;
                 let lifetime=i64::try_from(ACCOUNT_ATTEMPT_LIFETIME_MS).map_err(|_|AccountEntryStateError::Clock)?;
                 let expires=now.checked_add(lifetime).ok_or(AccountEntryStateError::Clock)?;
                 let response=AccountRequestChallengeResponse{attempt_id:SecretBytes::new(*attempt),nonce:SecretBytes::new(*nonce),expires_at_ms:u64::try_from(expires).map_err(|_|AccountEntryStateError::Clock)?};
                 let _encoded=Zeroizing::new(response.to_json().map_err(|_|AccountEntryStateError::Integrity)?);
                 let attempt_digest=digest(b"spl-account-request-attempt-v1",response.attempt_id.as_ref());
                 let nonce_digest=digest(b"spl-account-request-nonce-v1",response.nonce.as_ref());
-                let inserted=sqlx::query("INSERT INTO account_request_challenges (attempt_digest,nonce_digest,origin_digest,kind,intent,operation_id,device_id,issued_at_ms,expires_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+                let inserted=sqlx::query("INSERT INTO account_request_challenges (attempt_digest,nonce_digest,origin_digest,kind,intent,operation_id,device_id,issued_at_ms,expires_at_ms,hosted_personal_grant_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
                     .bind(attempt_digest.as_slice()).bind(nonce_digest.as_slice()).bind(origin.as_slice())
                     .bind(kind).bind(intent).bind(request.operation_id.as_bytes().as_slice())
-                    .bind(request.device_id.as_bytes().as_slice()).bind(now).bind(expires).execute(&mut *tx).await?.rows_affected();
+                    .bind(request.device_id.as_bytes().as_slice()).bind(now).bind(expires)
+                    .bind(hosted.map(|request| request.grant_id.as_bytes().as_slice()))
+                    .execute(&mut *tx).await?.rows_affected();
                 if inserted!=1 {return Err(AccountEntryStateError::Integrity);}
                 if sqlx::query("UPDATE account_entry_state SET challenge_rows=challenge_rows+1 WHERE singleton=1")
                     .execute(&mut *tx).await?.rows_affected()!=1 {return Err(AccountEntryStateError::Integrity);}
-                if $now(&mut tx).await?>=expires {return Err(AccountEntryStateError::ChallengeExpired);}
+                let now = $now(&mut tx).await?;
+                if grant_expiry.is_some_and(|grant_expiry| now >= grant_expiry) {
+                    // Withdraw the staged nonce and keep the admitted source and Device debt.
+                    if sqlx::query("DELETE FROM account_request_challenges WHERE attempt_digest=$1")
+                        .bind(attempt_digest.as_slice()).execute(&mut *tx).await?.rows_affected()!=1
+                        || sqlx::query("UPDATE account_entry_state SET challenge_rows=challenge_rows-1 WHERE singleton=1")
+                            .execute(&mut *tx).await?.rows_affected()!=1
+                    {
+                        return Err(AccountEntryStateError::Integrity);
+                    }
+                    $audit(&mut tx,AccountEntryEndpoint::RequestChallenge,source,
+                        AccountEntryFailureReason::AuthenticationDenied,
+                        &[AccountEntryPrivateBucket::DecodedDevice(request.device_id)]).await?;
+                    tx.commit().await?;
+                    return Ok(None);
+                }
+                if now>=expires {return Err(AccountEntryStateError::ChallengeExpired);}
                 tx.commit().await?;
-                Ok(response)
+                Ok(Some(response))
             }
         }
 
@@ -172,7 +235,7 @@ macro_rules! challenge_store {
             let (origin,kind,intent)=binding(trusted_origin,request)?;
             let now=$now(tx).await?;
             let attempt=digest(b"spl-account-request-attempt-v1",attempt);
-            let row=sqlx::query("SELECT nonce_digest,origin_digest,kind,intent,operation_id,device_id,issued_at_ms,expires_at_ms FROM account_request_challenges WHERE attempt_digest=$1")
+            let row=sqlx::query("SELECT nonce_digest,origin_digest,kind,intent,operation_id,device_id,issued_at_ms,expires_at_ms,hosted_personal_grant_id FROM account_request_challenges WHERE attempt_digest=$1")
                 .bind(attempt.as_slice())
                 .fetch_optional(&mut **tx).await?;
             let Some(row)=row else{return Ok(None);};
@@ -184,6 +247,13 @@ macro_rules! challenge_store {
             let retained_intent:i64=row.try_get("intent")?;
             let operation:Vec<u8>=row.try_get("operation_id")?;
             let device:Vec<u8>=row.try_get("device_id")?;
+            let hosted_personal_grant = row.try_get::<Option<Vec<u8>>, _>("hosted_personal_grant_id")?
+                .map(|bytes| {
+                    let id=Uuid::from_slice(&bytes).map_err(|_|AccountEntryStateError::Integrity)?;
+                    valid_id(id).map_err(|_|AccountEntryStateError::Integrity)?;
+                    if retained_kind!=1 || retained_intent!=1 {return Err(AccountEntryStateError::Integrity);}
+                    Ok(id)
+                }).transpose()?;
             if issued<=0 || issued.checked_add(120_000)!=Some(expires) || retained.len()!=32 {
                 return Err(AccountEntryStateError::Integrity);
             }
@@ -202,6 +272,7 @@ macro_rules! challenge_store {
                 kind:match retained_kind {1=>AccountRequestKind::Register,2=>AccountRequestKind::Admit,_=>AccountRequestKind::PasswordChange},
                 intent:if retained_intent==1 {AccountRequestIntent::Submit}else{AccountRequestIntent::Confirm},
                 expires_at_ms:expires,nonce_matches:retained==supplied,
+                hosted_personal_grant,
                 bindings_match:retained_origin.as_slice()==origin.as_slice() && retained_kind==kind && retained_intent==intent
                     && operation.as_slice()==request.operation_id.as_bytes().as_slice()
                     && device.as_slice()==request.device_id.as_bytes().as_slice(),
@@ -252,7 +323,8 @@ challenge_store!(
     audit_sqlite_account_entry_failure_in_transaction,
     claim_sqlite_account_request_challenge_in_transaction,
     finish_sqlite_account_request_challenge_in_transaction,
-    crate::append_deployment_audit_event_in_transaction
+    crate::append_deployment_audit_event_in_transaction,
+    check_sqlite_hosted_native_grant
 );
 challenge_store!(
     PostgresStore,
@@ -263,5 +335,6 @@ challenge_store!(
     audit_postgres_account_entry_failure_in_transaction,
     claim_postgres_account_request_challenge_in_transaction,
     finish_postgres_account_request_challenge_in_transaction,
-    crate::append_deployment_audit_event_in_postgres_transaction
+    crate::append_deployment_audit_event_in_postgres_transaction,
+    check_postgres_hosted_native_grant
 );
