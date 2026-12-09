@@ -60,7 +60,8 @@ if (invoked) {
 }
 
 const oldMigration = 20261024030000;
-const newMigration = 20261125000000;
+const hostedPersonalRegistrationMigration = 20261208000000;
+const newMigration = 20261208010000;
 const vaultId = Buffer.alloc(16, 0x11);
 const objectId = Buffer.alloc(16, 0x22);
 const organizationId = Buffer.alloc(16, 0x33);
@@ -187,8 +188,33 @@ export function inspectDatabase(path, current) {
       .all()
       .map((row) => row.version);
     assert(versions.includes(oldMigration));
+    assert.equal(versions.includes(hostedPersonalRegistrationMigration), current);
     assert.equal(versions.includes(newMigration), current);
     assert.equal(versions.at(-1), current ? newMigration : oldMigration);
+    const hostingTables = database
+      .prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND (name GLOB 'hosted_personal_*' OR name GLOB 'hosted_team_binding_*') ORDER BY name",
+      )
+      .all()
+      .map((row) => row.name);
+    assert.deepEqual(
+      hostingTables,
+      current
+        ? [
+            "hosted_personal_grants",
+            "hosted_personal_registration_profile",
+            "hosted_personal_services",
+            "hosted_team_binding_attempts",
+            "hosted_team_binding_profile",
+            "hosted_team_binding_services",
+          ]
+        : [],
+    );
+    const hasHostedGrantColumn = database
+      .prepare("PRAGMA table_info(account_request_challenges)")
+      .all()
+      .some((row) => row.name === "hosted_personal_grant_id");
+    assert.equal(hasHostedGrantColumn, current);
     const admissionTables = database
       .prepare(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('sync_write_admission', 'sync_write_admission_clock') ORDER BY name",

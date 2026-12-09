@@ -1034,7 +1034,7 @@ test("recovery probe follows the latest SQLite migration and preserves its old-i
   );
 });
 
-test("actual SQLite recovery inspection preserves old rows and requires the current access, identity, browser and Shared vault tables", async () => {
+test("actual SQLite recovery inspection preserves old rows and verifies the current schema", async () => {
   const directory = await mkdtemp(join(tmpdir(), "scoplen-recovery-schema-"));
   const path = join(directory, "scoplen.sqlite");
   const database = new DatabaseSync(path);
@@ -1050,6 +1050,14 @@ test("actual SQLite recovery inspection preserves old rows and requires the curr
       .filter((name) => /^\d{14}_.+\.sql$/.test(name))
       .sort();
     const old = 20261024030000;
+    const hostingTables = [
+      "hosted_personal_grants",
+      "hosted_personal_registration_profile",
+      "hosted_personal_services",
+      "hosted_team_binding_attempts",
+      "hosted_team_binding_profile",
+      "hosted_team_binding_services",
+    ];
     async function applyMigration(name) {
       database.exec(await readFile(new URL(name, migrations), "utf8"));
       database
@@ -1080,6 +1088,7 @@ test("actual SQLite recovery inspection preserves old rows and requires the curr
         );
     inspectDatabase(path, false);
     for (const table of [
+      ...hostingTables,
       "organization_grants",
       "organization_access_requests",
       "organization_auth_drafts",
@@ -1108,6 +1117,7 @@ test("actual SQLite recovery inspection preserves old rows and requires the curr
       await applyMigration(name);
     inspectDatabase(path, true);
     for (const table of [
+      ...hostingTables,
       "organization_grants",
       "organization_access_requests",
       "organization_auth_drafts",
@@ -1134,6 +1144,15 @@ test("actual SQLite recovery inspection preserves old rows and requires the curr
       });
       database.exec(`ALTER TABLE missing_recovery_table RENAME TO ${table}`);
     }
+    database.exec(
+      "ALTER TABLE account_request_challenges RENAME COLUMN hosted_personal_grant_id TO renamed_hosted_grant_id",
+    );
+    assert.throws(() => inspectDatabase(path, true), {
+      code: "ERR_ASSERTION",
+    });
+    database.exec(
+      "ALTER TABLE account_request_challenges RENAME COLUMN renamed_hosted_grant_id TO hosted_personal_grant_id",
+    );
     inspectDatabase(path, true);
   } finally {
     database.close();
