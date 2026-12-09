@@ -25,7 +25,7 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
-    /// Inspect an existing EvenRel instance before connecting an Organization.
+    #[command(about = "Inspect an existing EvenRel instance before connecting an Organization.")]
     Auth {
         #[command(subcommand)]
         command: auth::Command,
