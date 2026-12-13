@@ -27,6 +27,7 @@ use scoplen_api::{
     auth::AuthTokenResponse,
     group_policy::{PolicyCreateRequest, PolicyFields, PolicyReplaceRequest, PolicyResource},
     inventory::{InventoryResource, InventoryType},
+    krl::{MAX_USER_CA_KRL_BYTES, USER_CA_KRL_CONTENT_TYPE},
     organization::{OrganizationCreateRequest, OrganizationResource, OrganizationUpdateRequest},
     team::{
         TeamAcceptanceReceipt, TeamInvitationAcceptRequest, TeamInvitationCreateRequest,
@@ -179,6 +180,8 @@ fn browser_session(reply: &Reply, initial: bool) -> Result<(Zeroizing<String>, Z
 fn response_limit(path: &str, method: &str, status: u16) -> usize {
     if status >= 400 {
         MAX_AUDIT_PROBLEM_BYTES
+    } else if method == "GET" && status == 200 && krl_route(path) {
+        MAX_USER_CA_KRL_BYTES
     } else if path.split('?').next().is_some_and(|path| path.ends_with("/audit-events/verify")) {
         MAX_AUDIT_VERIFICATION_BYTES
     } else if path.split('?').next().is_some_and(|path| path.ends_with("/audit-events")) {
@@ -208,6 +211,12 @@ fn response_limit(path: &str, method: &str, status: u16) -> usize {
     }
 }
 
+fn krl_route(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    matches!(parts.as_slice(), ["", "api", "v1", "orgs", org, "certificate-authorities", ca, "krl"]
+        if [org, ca].iter().all(|id| Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == **id)))
+}
+
 fn snippet_route(path: &str) -> Option<bool> {
     let path = path.split('?').next()?;
     let parts: Vec<_> = path.split('/').collect();
@@ -233,14 +242,18 @@ fn validate_headers(headers: &HeaderMap, path: &str, status: u16) -> Result<()> 
         || (!cookie_allowed && headers.contains_key("set-cookie"))
         || headers.contains_key("access-control-allow-origin")
         || headers.contains_key("access-control-allow-credentials")
-        || (path.contains("/audit-events") && headers.contains_key("etag"))
+        || ((path.contains("/audit-events") || krl_route(path)) && headers.contains_key("etag"))
     {
         return Err("audit consumer response privacy metadata invalid");
     }
-    if status != 204
-        && header("content-type")
-            != Some(if status >= 400 { "application/problem+json" } else { "application/json" })
-    {
+    let expected_type = if status >= 400 {
+        "application/problem+json"
+    } else if status == 200 && krl_route(path) {
+        USER_CA_KRL_CONTENT_TYPE
+    } else {
+        "application/json"
+    };
+    if status != 204 && header("content-type") != Some(expected_type) {
         return Err("audit consumer response content type invalid");
     }
     Ok(())
@@ -1054,6 +1067,30 @@ mod tests {
         assert_eq!(response_limit("/api/v1/orgs/x/certificates", "POST", 201), 131_072);
         assert_eq!(response_limit("/api/v1/orgs/x/grants?limit=500", "GET", 503), 4_096);
         assert_eq!(response_limit("/api/v1/orgs/x/certificates", "POST", 403), 4_096);
+    }
+
+    #[test]
+    fn krl_transport_only_accepts_bounded_binary_snapshots_on_the_native_route() {
+        let path = format!(
+            "/api/v1/orgs/{}/certificate-authorities/{}/krl",
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        );
+        assert_eq!(response_limit(&path, "GET", 200), 4_194_304);
+        assert_eq!(response_limit(&path, "GET", 404), 4_096);
+        assert_eq!(response_limit(&path, "POST", 200), 8_192);
+        let mut reply = headers();
+        assert!(validate_headers(&reply, &path, 200).is_err());
+        reply.insert("content-type", "application/octet-stream".parse().unwrap());
+        assert!(validate_headers(&reply, &path, 200).is_ok());
+        assert!(validate_headers(&reply, &path, 503).is_err());
+        for other in [format!("{path}?partial=true"), format!("{}x", path), format!("/other{path}")]
+        {
+            assert_eq!(response_limit(&other, "GET", 200), 8_192);
+            assert!(validate_headers(&reply, &other, 200).is_err());
+        }
+        reply.insert("etag", "fixture".parse().unwrap());
+        assert!(validate_headers(&reply, &path, 200).is_err());
     }
 
     #[test]

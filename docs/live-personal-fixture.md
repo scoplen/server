@@ -299,6 +299,67 @@ creates `browser-accounts.started` before its first request; after any failure, 
 owned fixture instead of repeating a possibly committed registration. These Accounts and
 their initial Devices share the fixture's disposable lifecycle.
 
+### Hosted certificate checks with the original Device
+
+For the combined airily.io and EvenRel acceptance run, add `--verify-governance`
+to that command. The helper stays alive and retains the Owner Device signing
+key in memory. The controller must never copy that key into the browser or Cloud.
+Register the Host permission in the disposable customer catalog before creating
+its Space. Configure the exact login issuer and the decision endpoint separately
+in the native Server trust policy.
+
+Wait for `governance-accounts.passed` before reading the Account descriptor.
+For each row below, exclusively create an empty regular file named
+`governance-<phase>.run` in the new private fixture directory after the stated
+action. Wait for `governance-<phase>.passed` containing exactly `passed\n`
+before proceeding. The helper discovers the Owner's single Organization over
+HTTPS and creates its own User CA and Host.
+
+| Phase | Controller action | Expected Device result |
+| --- | --- | --- |
+| `enabled` | Activate governance and grant the human permission before linking | New issuance denied |
+| `proved` | Confirm the native link and complete proof for the registered Device | Valid Host certificate and identical receipt on replay. A temporary Cedar forbid blocks new issuance and recovery until removed |
+| `withdrawn` | Withdraw the human certificate grant only | Original receipt and new issuance both denied |
+| `restored` | Grant the same permission again | Original certificate returned unchanged |
+| `offline` | Stop the customer issuer, leaving its HTTPS ingress up | Both governed operations return retryable 503 with no change. An independent native team and Personal sync still work |
+| `unlinked` | Remove the personal link, restart the issuer and verify its identity | Both operations return 403 |
+
+Require `governance-cedar.passed` with `proved` and `governance-native.passed`
+with `offline`. The latter check creates a separate Organization under the
+same Account, issues and recovers an SSH certificate and verifies a signed,
+encrypted Personal Host through upload, download and local decryption.
+Require a successful process exit as well as the last acknowledgement.
+The controller has eight minutes from Account preparation to complete the
+sequence. Discard the fixture on interruption. No certificate or private key
+crosses the checkpoint files.
+
+To check the effect on SSH, also pass `--governance-ssh-image <image-id>`
+with the complete lowercase SHA-256 ID of the trusted local OpenSSH probe
+image. The helper runs it with pulls disabled and no external network.
+Only public certificate material and probe markers are mounted. A fresh
+SSH subject key is piped into the container and held on a memory filesystem.
+The Account and Device secrets stay in the native process. The `proved`
+phase now waits for an established SSH connection. Withdraw the grant
+promptly, within the probe's 30-second window. Require
+`governance-ssh.passed` alongside `governance-withdrawn.passed` before
+restoring the grant. The original authenticated CA snapshot is empty.
+Withdrawing the EvenRel permission does not add the existing serial to that
+list. The already-issued valid certificate permits established SSH, new SSH
+and SFTP.
+
+At `unlinked` the SSH variant also checks the last active Owner conflict,
+invites the second disposable Account and promotes it to Owner. That Owner
+suspends the first. The suspended member's Device must lose access to the
+governed CA snapshot while retaining the independent Organization's original
+certificate receipt and encrypted Personal Host. The second Device downloads a KRL containing the certificate's
+serial. The helper restores the first Owner, checks that the snapshot is
+unchanged and returns the second membership to Member. The test host accepts
+fresh SSH and SFTP with its previous list. It then installs the downloaded
+list under `RevokedKeys` and rejects both fresh connections while the original
+SSH transport still runs a command. Require `governance-krl.passed` and
+successful helper exit. Host-agent distribution and Gateway sessions are
+separate checks.
+
 ## Ordinary native password-change HTTPS acceptance
 
 Build the server and example from the same current checkout. Prepare a new private fixture

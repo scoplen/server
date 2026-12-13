@@ -34,6 +34,8 @@ use super::{
 };
 use crate::{Https, Result};
 
+#[path = "governed_browser.rs"]
+pub(super) mod governed_browser;
 #[path = "grants_handoff.rs"]
 mod handoff;
 #[path = "inventory_import.rs"]
@@ -664,11 +666,18 @@ async fn ca(https: &Https, actor: Actor<'_>, org: Uuid) -> Result<UserCaResource
 }
 
 fn request(targets: CertificateTargets) -> Result<CertificateIssuanceRequest> {
+    request_with_subject(targets).map(|(body, _)| body)
+}
+
+fn request_with_subject(
+    targets: CertificateTargets,
+) -> Result<(CertificateIssuanceRequest, ssh_key::PrivateKey)> {
     let seed = random_key().map_err(|_| "Grant acceptance subject generation failed")?;
-    let public = PublicKey::new(Ed25519Keypair::from_seed(seed.as_bytes()).public.into(), "")
-        .to_openssh()
-        .map_err(|_| "Grant acceptance public subject invalid")?;
+    let subject = ssh_key::PrivateKey::from(Ed25519Keypair::from_seed(seed.as_bytes()));
+    let public =
+        subject.public_key().to_openssh().map_err(|_| "Grant acceptance public subject invalid")?;
     CertificateIssuanceRequest::new(public, targets, "deploy", 86_400)
+        .map(|body| (body, subject))
         .map_err(|_| "Grant acceptance certificate request invalid")
 }
 
@@ -700,7 +709,7 @@ fn issued(
     org: Uuid,
     requester: &Registration,
     cap: Option<u64>,
-) -> Result<()> {
+) -> Result<CertificateIssuanceResponse> {
     let response = CertificateIssuanceResponse::from_http_json(
         &reply.body,
         reply.header("etag"),
@@ -747,7 +756,7 @@ fn issued(
     {
         return Err("Grant certificate trust, scope or expiry differs");
     }
-    Ok(())
+    Ok(response)
 }
 
 async fn deny_sign(

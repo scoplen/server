@@ -348,7 +348,37 @@ pub(super) async fn prepare_browser_accounts(
     https: &Https,
     directory: &Path,
     server_pid: u32,
+    verify_governance: bool,
+    governance_ssh_image: Option<&str>,
 ) -> Result<PathBuf> {
+    let (owner, member, descriptor) = tokio::time::timeout(
+        Duration::from_secs(120),
+        register_browser_accounts(https, directory, server_pid),
+    )
+    .await
+    .map_err(|_| "browser Account preparation exceeded its deadline; abandon this fixture")??;
+    if verify_governance {
+        tokio::time::timeout(
+            Duration::from_secs(480),
+            Box::pin(grants::governed_browser::verify(
+                https,
+                &owner,
+                &member,
+                directory,
+                governance_ssh_image,
+            )),
+        )
+        .await
+        .map_err(|_| "browser governance checks timed out; abandon this fixture")??;
+    }
+    Ok(descriptor)
+}
+
+async fn register_browser_accounts(
+    https: &Https,
+    directory: &Path,
+    server_pid: u32,
+) -> Result<(Registration, Registration, PathBuf)> {
     let owner = Registration::new(&https.origin)?;
     owner.register(https).await?;
     let member = Registration::new(&https.origin)?;
@@ -372,7 +402,7 @@ pub(super) async fn prepare_browser_accounts(
     let encoded =
         serde_json::to_string(&value).map_err(|_| "browser Account descriptor encoding failed")?;
     super::write_private(&descriptor, &encoded)?;
-    Ok(descriptor)
+    Ok((owner, member, descriptor))
 }
 
 async fn fresh_proof(

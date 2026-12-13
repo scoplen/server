@@ -127,6 +127,12 @@ enum Command {
         /// The fixture controller's running spl-server process id; never starts or stops it.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         server_pid: u32,
+        /// Keep the Owner Device in memory for the hosted governance checks.
+        #[arg(long)]
+        verify_governance: bool,
+        /// Pinned local OpenSSH image for the already-issued certificate check.
+        #[arg(long, requires = "verify_governance", value_parser = pinned_ssh_image)]
+        governance_ssh_image: Option<String>,
     },
     /// Once only: verify Organization audit reads with genuine Device and browser sessions.
     VerifyAudit { directory: PathBuf },
@@ -189,6 +195,17 @@ struct Descriptor<'a> {
     origin: &'a str,
     operator_lifecycle_verified: bool,
     ca_certificate: PathBuf,
+}
+
+fn pinned_ssh_image(value: &str) -> Result<String> {
+    if value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        Ok(value.to_owned())
+    } else {
+        Err("supply a complete lowercase local OpenSSH image ID")
+    }
 }
 
 #[tokio::main]
@@ -323,7 +340,12 @@ async fn run(command: Command) -> Result<()> {
             )?;
             println!("public Account and encrypted sync remain available after daily failure");
         }
-        Command::PrepareBrowserAccounts { directory, server_pid } => {
+        Command::PrepareBrowserAccounts {
+            directory,
+            server_pid,
+            verify_governance,
+            governance_ssh_image,
+        } => {
             let directory = canonical_fixture_directory(&directory)?;
             let config = fixture_config(&directory)?;
             let origin = config.public_origin().map_err(|_| "prepared origin is invalid")?;
@@ -332,14 +354,18 @@ async fn run(command: Command) -> Result<()> {
                 &directory.join("browser-accounts.started"),
                 "One attempt only; discard this fixture after any failure.",
             )?;
-            let descriptor = tokio::time::timeout(
-                Duration::from_secs(120),
-                account::prepare_browser_accounts(&https, &directory, server_pid),
-            )
+            let descriptor = tokio::spawn(async move {
+                account::prepare_browser_accounts(
+                    &https,
+                    &directory,
+                    server_pid,
+                    verify_governance,
+                    governance_ssh_image.as_deref(),
+                )
+                .await
+            })
             .await
-            .map_err(
-                |_| "browser Account preparation exceeded its deadline; abandon this fixture",
-            )??;
+            .map_err(|_| "browser Account preparation failed; abandon this fixture")??;
             println!("browser Accounts prepared: {}", descriptor.display());
         }
         Command::VerifyAudit { directory } => {
@@ -1206,6 +1232,18 @@ fn verify_organization_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_ssh_probe_requires_governance_and_an_immutable_local_image() {
+        let fixed = ["consumer", "prepare-browser-accounts", "private", "--server-pid", "1"];
+        let parse = |args: &[&str]| Cli::try_parse_from(fixed.iter().chain(args));
+        let valid = format!("sha256:{}", "a".repeat(64));
+        assert!(parse(&["--governance-ssh-image", &valid]).is_err());
+        for invalid in ["local:latest", "--privileged", "sha256:abc", &valid.to_uppercase()] {
+            assert!(parse(&["--verify-governance", "--governance-ssh-image", invalid]).is_err());
+        }
+        assert!(parse(&["--verify-governance", "--governance-ssh-image", &valid]).is_ok());
+    }
 
     pub(super) struct Scratch(pub(super) PathBuf);
 
