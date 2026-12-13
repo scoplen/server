@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Operator-controlled network and TLS admission for identity and governance providers.
 
-use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use ipnet::IpNet;
 use reqwest::{Certificate, Client, RequestBuilder, StatusCode, dns, header};
@@ -256,13 +261,29 @@ fn fingerprint(issuer: &str, networks: &[IpNet], ca: Option<&[u8]>) -> [u8; 32] 
 
 struct AdmittedResolver(Arc<[IpNet]>);
 
+fn is_localhost(name: &str) -> bool {
+    let host = name.strip_suffix('.').unwrap_or(name);
+    host.rsplit('.').next().is_some_and(|label| label.eq_ignore_ascii_case("localhost"))
+}
+
 impl dns::Resolve for AdmittedResolver {
     fn resolve(&self, name: dns::Name) -> dns::Resolving {
         let networks = Arc::clone(&self.0);
         Box::pin(async move {
-            let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?;
-            let admitted: Vec<_> =
-                addresses.filter(|address| allows(&networks, address.ip())).collect();
+            // RFC 6761 §6.3 reserves the entire suffix. Some system resolvers
+            // return external addresses for subdomains of localhost.
+            let permitted = |address: &SocketAddr| allows(&networks, address.ip());
+            let admitted: Vec<_> = if is_localhost(name.as_str()) {
+                [
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                ]
+                .into_iter()
+                .filter(permitted)
+                .collect()
+            } else {
+                tokio::net::lookup_host((name.as_str(), 0)).await?.filter(permitted).collect()
+            };
             if admitted.is_empty() {
                 return Err(io::Error::other("no permitted issuer address").into());
             }
@@ -296,6 +317,26 @@ fn allows(networks: &[IpNet], ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn localhost_issuers_only_resolve_to_explicitly_permitted_loopback_addresses() {
+        use reqwest::dns::Resolve as _;
+
+        for name in ["localhost", "localhost.", "tenant.auth.localhost", "Tenant.LOCALHOST."] {
+            assert!(is_localhost(name));
+        }
+        for name in ["notlocalhost", "localhost.example", "local.host", "localhost.."] {
+            assert!(!is_localhost(name));
+        }
+        let issuer = || "tenant.auth.localhost".parse().expect("fixture host");
+        let broad = ["0.0.0.0/0", "::/0"].map(|value| value.parse().expect("fixture CIDR"));
+        assert!(AdmittedResolver(broad.into()).resolve(issuer()).await.is_err());
+        for (cidr, expected) in [("127.0.0.1/32", "127.0.0.1:0"), ("::1/128", "[::1]:0")] {
+            let resolver = AdmittedResolver([cidr.parse().expect("fixture CIDR")].into());
+            let addresses: Vec<_> = resolver.resolve(issuer()).await.expect("admitted").collect();
+            assert_eq!(addresses, [expected.parse::<SocketAddr>().expect("fixture address")]);
+        }
+    }
 
     #[test]
     fn socket_admission_excludes_non_unicast_and_requires_exact_loopback() {

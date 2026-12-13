@@ -559,7 +559,10 @@ setup and acceptance.
 Deployment operators can prepare `[[enterprise_identity.trusted_issuers]]` entries with
 the exact issuer, the approved IPv4 or IPv6 CIDRs, and an optional `ca_certificate` PEM
 bundle. Use identical entries on all API replicas. Run `spl-server --validate-config`
-to check these settings locally. The browser test still requires the server-side provider
+to check these settings locally. For a local issuer or governance endpoint under
+`localhost`, the Server resolves the name locally. Allow the exact address
+`127.0.0.1/32` or `::1/128` as appropriate. The certificate must cover the
+configured hostname. The browser test still requires the server-side provider
 exchange and callback. Server application logs omit HTTP and TLS wire traces, including
 when trace-level logging is enabled.
 
