@@ -1084,8 +1084,7 @@ mod tests {
         reply.insert("content-type", "application/octet-stream".parse().unwrap());
         assert!(validate_headers(&reply, &path, 200).is_ok());
         assert!(validate_headers(&reply, &path, 503).is_err());
-        for other in [format!("{path}?partial=true"), format!("{}x", path), format!("/other{path}")]
-        {
+        for other in [format!("{path}?partial=true"), format!("{path}x"), format!("/other{path}")] {
             assert_eq!(response_limit(&other, "GET", 200), 8_192);
             assert!(validate_headers(&reply, &other, 200).is_err());
         }
