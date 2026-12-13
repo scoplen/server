@@ -1514,6 +1514,11 @@ directory. Set `SCOPLEN_ACCEPTANCE_CHROMIUM` to a local Chromium executable and
 `SCOPLEN_ACCEPTANCE_PLAYWRIGHT_MODULE` to the absolute path of the test runner's
 `playwright-core/index.mjs`. Use Node 24. The browser maps the test origin to its
 private loopback listener and uses the certificate pin for that fixture.
+The test defaults to the bundled Console's browser check. When testing an
+independent Console build, set `SCOPLEN_ACCEPTANCE_OWNER_CONSOLE_SCRIPT` to
+the absolute path of its reviewed `scripts/check-governance-console.mjs`.
+The script receives disposable credentials on standard input. Use only a
+trusted local script matched to the assets under test.
 
 ```sh
 cargo test --locked -p scoplen-server --lib --features postgres-integration sqlite_deployed_issuer_owner_console -- --ignored --test-threads=1 --nocapture

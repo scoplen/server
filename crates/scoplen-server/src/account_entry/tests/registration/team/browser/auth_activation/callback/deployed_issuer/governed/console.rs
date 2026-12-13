@@ -82,8 +82,14 @@ async fn sqlite_deployed_issuer_owner_console() {
 }
 
 fn run_browser(handoff: &[u8]) {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../web/console/scripts/check-governance-console.mjs");
+    let script = std::env::var_os("SCOPLEN_ACCEPTANCE_OWNER_CONSOLE_SCRIPT").map_or_else(
+        || {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../web/console/scripts/check-governance-console.mjs")
+        },
+        std::path::PathBuf::from,
+    );
+    assert!(script.is_absolute() && script.is_file(), "expected a trusted Owner Console script");
     let mut child = Command::new("node")
         .arg(script)
         .stdin(Stdio::piped())
