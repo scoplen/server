@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-144 read-only timeline and contiguous original-byte verification.
+//! Read-only audit timeline with verification of contiguous events using their original bytes.
 
 use axum::{
     Router,

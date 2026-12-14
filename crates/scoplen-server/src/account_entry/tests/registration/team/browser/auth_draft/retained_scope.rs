@@ -115,7 +115,7 @@ async fn retained_ceiling(f: &Fixture) {
         assert_eq!(resource(&reply, 200, org), expected);
     }
 
-    // A family issued with D-166 can still manage drafts after refresh with its original ceiling.
+    // Refresh preserves draft management within the original session family scope.
     scope::set_scope(f, fresh_family.family_id, &before_test).await;
     rotate_browser(&tls, &mut fresh_browser).await;
     let retained = scope::current_session(f, &fresh_browser).await.unwrap();

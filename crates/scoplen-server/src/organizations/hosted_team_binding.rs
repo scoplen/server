@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-181 Team binding exchanges under separate service and native Account authority.
+//! Hosted Team binding with separate service and native Account authority.
 
 use std::{net::SocketAddr, time::Duration};
 

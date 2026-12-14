@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Mounted D-170 HTTPS ceremonies backed by a separately running TLS issuer.
+//! Link a member identity over HTTPS using an independent TLS issuer.
 
 use scoplen_api::member_link::{
     LinkAttempt, LinkAttemptStarted, LinkMembership, LinkResponseHeaders, MemberLink,

@@ -377,7 +377,7 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns an error when the public host or port cannot form a canonical K-3 origin.
+    /// Returns an error when the public host or port cannot form a canonical HTTPS origin.
     pub fn public_origin(&self) -> Result<String, ConfigError> {
         if self.server.public_port == 0 {
             return Err(ConfigError::Invalid(
@@ -868,13 +868,13 @@ impl SyncSettings {
         }
     }
 
-    /// Return the validated settings to pass when mounting the authenticated K-4 router.
+    /// Return validated rate limits for the authenticated sync router.
     pub(crate) fn write_rate_limits(&self) -> Result<WriteRateLimits, ConfigError> {
         WriteRateLimits::new(self.write_requests_per_second, self.write_burst)
             .map_err(ConfigError::Invalid)
     }
 
-    /// Return validated write bounds for the authenticated K-4 router.
+    /// Return validated write bounds for the authenticated sync router.
     pub(crate) fn write_body_limits(&self) -> Result<WriteBodyLimits, ConfigError> {
         WriteBodyLimits::new(self.max_envelope_bytes, self.max_batch_objects, self.max_batch_bytes)
             .map_err(ConfigError::Invalid)
@@ -970,7 +970,7 @@ impl StorageSettings {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct KmsSettings {
-    /// Backend name. Only `local` is available in the current server baseline.
+    /// Backend name. Only `local` is supported.
     pub backend: String,
     /// Optional local deployment-key file path.
     pub key_file: Option<PathBuf>,

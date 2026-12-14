@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-169 public connection read and original browser family suspension over real HTTPS.
+//! Read a connection and suspend it from the original browser family over HTTPS.
 
 use axum::{body::Body, http::Request};
 use scoplen_api::{

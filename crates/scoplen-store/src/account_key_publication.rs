@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-115 publication with request-bound identity and account state in one transaction.
+//! Publish account keys with request-bound identity and account state in one transaction.
 
 use std::{
     collections::BTreeSet,

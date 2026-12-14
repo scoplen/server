@@ -58,7 +58,7 @@ pub(super) async fn verify_request_response_loss(https: &Https) -> Result<()> {
     requests::verify_response_loss(https).await
 }
 
-/// Verify the smallest genuine two-tenant negative matrix used by D-126.
+/// Verify tenant isolation across inventory reads and membership removal.
 ///
 /// This deliberately uses two newly registered Accounts and two newly created
 /// Organizations. It proves that inventory reads resolve the durable tenant,

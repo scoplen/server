@@ -257,7 +257,7 @@ macro_rules! user_ca {
                 Ok(CertificateAccess { evaluated_at:now,sign_in,not_after,governance })
             }
 
-            /// Issue one real D-88/D-90 certificate after current direct-path authorization.
+            /// Issue one SSH user certificate after current direct-path authorization.
             /// Serial, issued Resource, original receipt and organization audit commit together.
             /// # Errors
             /// Denied/foreign targets disclose no certificate; unknown COMMIT supports only

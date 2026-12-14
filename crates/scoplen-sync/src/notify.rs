@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Local fan-out for content-free K-4 sync notifications.
+//! Local fan-out for content-free sync notifications.
 
 #![forbid(unsafe_code)]
 

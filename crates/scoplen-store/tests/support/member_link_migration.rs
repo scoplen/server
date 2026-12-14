@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-170 storage constraints and the populated native Membership upgrade.
+//! Member identity link constraints and migration of existing Membership rows.
 
 use uuid::Uuid;
 

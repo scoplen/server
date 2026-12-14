@@ -133,7 +133,7 @@ macro_rules! challenge_store {
                     .ok_or(AccountEntryStateError::Integrity)
             }
 
-            /// Validate a D-182 grant in the transaction that links it to a native challenge.
+            /// Validate a hosted grant in the transaction that links it to a native challenge.
             ///
             /// # Errors
             /// Rate or storage errors retain the normal request-challenge semantics.

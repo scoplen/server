@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-134 name settings through the current Organization Cedar boundary.
+//! Organization name settings authorized by Cedar.
 
 #[cfg(test)]
 use cedar_policy::{Context, Decision, Entities, EntityUid, PolicySet, Request};

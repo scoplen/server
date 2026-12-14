@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-181 binding receipts for one isolated hosted Team deployment.
+//! Binding receipts for one isolated hosted Team deployment.
 
 use std::collections::HashSet;
 

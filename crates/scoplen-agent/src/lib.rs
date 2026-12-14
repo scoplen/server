@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Host agent boundary. Implemented in roadmap gate V8.
+//! Host agent component identifier.
 
 #![forbid(unsafe_code)]
 

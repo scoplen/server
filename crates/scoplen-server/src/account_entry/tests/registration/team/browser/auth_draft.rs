@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-166 through verified HTTPS, native Device and independent Account-browser sessions.
+//! Issuer drafts over verified HTTPS with native Device and independent Account-browser sessions.
 
 use axum::{body::Body, http::Request};
 use scoplen_api::auth_connection_draft::{DraftCreate, DraftResource};

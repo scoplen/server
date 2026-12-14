@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Synchronization storage boundary and HTTP contract adapter.
 //!
-//! The HTTP adapter implements the K-4 CBOR request/response boundary over the selected durable
-//! SQLite or PostgreSQL backend. Authentication remains an explicit trait boundary; the server
+//! The HTTP adapter handles CBOR sync requests and responses over the selected durable
+//! SQLite or PostgreSQL backend. Authentication uses a dedicated trait. The server
 //! supplies the production enrolled-device JWT/DPoP and current Personal authorization adapter.
 
 #![forbid(unsafe_code)]

@@ -12,7 +12,7 @@ fn write_headers<'a>(authorization: &'a str, proof: &'a str) -> [(&'static str, 
 }
 
 fn signed_opaque_write(vault: Uuid, device: Uuid, object: Uuid, size: usize) -> SyncWrite {
-    // Exercise server-side opaque-signature admission independently of K-1 plaintext limits.
+    // Exercise server-side opaque-signature admission independently of plaintext object limits.
     let mut write = signed_write(vault, device, object);
     let mut envelope = ObjectEnvelope::decode(&write.payload).expect("envelope");
     envelope.ciphertext.resize(size - (1 + 4 + 24 + 16 + 64), 0x51);

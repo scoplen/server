@@ -8,8 +8,8 @@
 //! Any error requires rollback of the entire caller transaction; absence is no negative receipt.
 //! Password ownership is fixed on Account creation. Missing credential state on a password-owned
 //! Account fails closed and never reclassifies it as a legacy Account.
-//! Before creation, the protocol coordinator must hold the Account-entry singleton lock and
-//! validate deployment-wide Device/key freshness. It precedes D-129 and Account/vault locks.
+//! Hold the Account-entry singleton lock while checking deployment-wide Device/key
+//! freshness. Acquire it before ID reservation and the Account and vault locks.
 
 use scoplen_api::{
     account_admission::{
@@ -103,7 +103,7 @@ macro_rules! bootstrap {
         /// Create the complete initial aggregate inside the caller's business transaction.
         ///
         /// Only new Accounts are accepted: no legacy credential attachment, overwrite, replay,
-        /// challenge, receipt, audit or authorization is supplied here. Reserve the D-129 guard
+        /// challenge, receipt, audit or authorization is supplied here. Reserve the Account ID
         /// before Account/vault locks. The caller must roll back on error and commit all required
         /// protocol state/audit together; this helper never commits or returns a capability.
         /// # Errors

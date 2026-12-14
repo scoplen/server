@@ -618,7 +618,7 @@ impl SqliteStore {
     /// List shared vaults for a current account member in stable vault-id order.
     ///
     /// Removed members have no row and cannot see the vault or its rotation state. Personal
-    /// vaults are listed separately by account ownership; organization vaults are still pending.
+    /// vaults are listed separately by account ownership.
     ///
     /// # Errors
     ///
@@ -753,8 +753,8 @@ impl SqliteStore {
 
     /// Return the non-retired wrapped keys for one shared-vault member.
     ///
-    /// The current creation boundary stores epoch one in the membership row. Future rotation
-    /// migrations can add rows without changing this service-facing representation.
+    /// Each row contains one key wrap for this member. Return the remaining epochs
+    /// in ascending order after excluding retired epochs.
     ///
     /// # Errors
     ///
@@ -2962,8 +2962,8 @@ fn validate_batch(
         if write.envelope.is_empty() || write.envelope.len() > limits.max_envelope_bytes {
             return Err(SyncStoreError::InvalidEnvelope);
         }
-        // K-4's four-field map: map header, four keys, UUID bytes and boolean, then the
-        // variable base and byte-string header. Count the wire request without cloning payloads.
+        // Count the CBOR map header, four keys, UUID bytes and boolean, then the
+        // variable base and byte-string header without cloning the payload.
         total_bytes = total_bytes
             .checked_add(23)
             .and_then(|bytes| bytes.checked_add(write.base_sequence.map_or(1, cbor_argument_bytes)))

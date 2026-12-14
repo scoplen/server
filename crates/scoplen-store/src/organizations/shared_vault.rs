@@ -399,7 +399,7 @@ macro_rules! shared_vaults {
             ///
             /// The caller supplies its original verified sync-write Device principal and
             /// token expiry. The transaction checks current identity, the Owner Membership,
-            /// Cedar, the reviewed Account publication and the exact K-2 wrap before commit.
+            /// Cedar, the reviewed Account publication and the exact vault key wrap before commit.
             ///
             /// # Errors
             /// Returns a fixed authority, conflict, quota, storage or unknown-commit failure.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Durable storage for the K-4 account key bundle.
+//! Durable storage for the sync account key bundle.
 //!
 //! The service owns authentication, signature verification, and membership checks.  This module
 //! only validates persistence bounds and performs an atomic revision compare-and-swap.  Key
@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use crate::{PostgresStore, RelationalStore, SqliteStore};
 
-/// Maximum size of one opaque key artifact, as specified by K-4.
+/// Maximum encoded size of one opaque key artifact in the sync protocol.
 pub const MAX_KEY_ARTIFACT_BYTES: usize = 64 * 1024;
 /// Maximum number of device wraps in one account bundle update.
 pub const MAX_DEVICE_WRAPS: usize = 1_000;
@@ -147,13 +147,13 @@ pub enum AccountKeyStoreError {
     /// A required opaque artifact is empty.
     #[error("account key artifact is empty: {0}")]
     EmptyArtifact(&'static str),
-    /// An opaque artifact exceeds the K-4 per-field bound.
+    /// An opaque artifact exceeds the sync protocol's per-field bound.
     #[error("account key artifact exceeds {MAX_KEY_ARTIFACT_BYTES} bytes: {0}")]
     ArtifactTooLarge(&'static str),
     /// Device wraps must be non-empty, sorted, and unique.
     #[error("account key device wraps must be non-empty, sorted, and unique")]
     InvalidDeviceWraps,
-    /// Device wraps exceed the K-4 count bound.
+    /// Device wraps exceed the sync protocol limit.
     #[error("account key device wraps exceed {MAX_DEVICE_WRAPS} entries")]
     DeviceWrapLimit,
     /// A mutation would make an authenticated account-key response exceed its fixed wire bound.

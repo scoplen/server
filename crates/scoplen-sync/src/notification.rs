@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Bounded D-75 notification handshake and authenticated connection lifecycle.
+//! Bounded WebSocket notification handshake and authenticated connection lifecycle.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

@@ -246,8 +246,8 @@ macro_rules! probe_key_store {
 
             /// Rewrap the existing Kprobe without changing its value or resetting any debt.
             ///
-            /// This only changes KMS protection. Replacing Kprobe itself needs the separately
-            /// coordinated D-128 quiet maintenance transition and is not exposed here.
+            /// This only changes KMS protection. Replacing Kprobe itself requires a
+            /// separate maintenance operation while the deployment is idle.
             ///
             /// # Errors
             /// Returns storage, integrity, entropy, clock, audit or uncertain-commit failure.

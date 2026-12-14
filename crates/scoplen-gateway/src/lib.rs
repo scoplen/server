@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Managed data-path gateway boundary. Implemented in roadmap gate V9.
+//! Managed gateway component identifier.
 
 #![forbid(unsafe_code)]
 

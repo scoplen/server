@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-128 registration and explicit historical confirmation, with no session authority.
+//! Registration and confirmation of previous registrations without issuing a session.
 //!
 //! HTTP must admit the actual source before collecting the body, validate native transport
 //! metadata, and hold its bounded proof-validation permit/deadline. This module owns strict
 //! structural decoding, private admission, proofs, receipts, mandatory audit and COMMIT.
-//! The shared Account-entry singleton precedes D-129, Account and deployment-audit locks.
+//! Lock the Account-entry singleton before the ID reservation, Account and deployment audit.
 
 use std::net::IpAddr;
 

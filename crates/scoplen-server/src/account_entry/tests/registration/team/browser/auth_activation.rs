@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-169 activation initiation across the mounted HTTPS and independent OIDC boundaries.
+//! Start an identity connection over HTTPS with an independent OIDC provider.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use scoplen_api::{

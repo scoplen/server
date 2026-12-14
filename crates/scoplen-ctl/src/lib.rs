@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Administration CLI boundary. Implemented in roadmap gate V12.
+//! Administration CLI component identifier.
 
 #![forbid(unsafe_code)]
 

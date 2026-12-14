@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-128 independent Device admission and explicit immutable historical confirmation.
+//! Independent Device admission and explicit confirmation of immutable admission records.
 //!
 //! The native adapter owns actual-source and HTTP metadata admission plus the bounded proof
 //! permit. This coordinator owns structural decoding, private admission, current CAS/proofs,

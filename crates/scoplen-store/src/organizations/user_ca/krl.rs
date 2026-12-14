@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Atomic D-141 activation, persisted snapshots and CA-owned serial revocations.
+//! Atomic key revocation list activation, persisted snapshots and CA-owned serial revocations.
 
 use super::{
     CertificateIssuanceResponse, CurrentPrincipal, Error, Postgres, PostgresStore, Row, Sqlite,

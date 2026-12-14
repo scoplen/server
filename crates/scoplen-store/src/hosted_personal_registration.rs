@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Durable D-182 hosting authority and one-use Personal registration grants.
+//! Durable hosting authority and one-use Personal registration grants.
 
 use std::{fmt, time::Duration};
 

@@ -544,7 +544,7 @@ async fn bounds(mut f: Fixture) {
     let snapshot =
         decode(&protected(&f, "GET", PATH, &[], &identity.token, &identity.client).await);
     assert!(snapshot.certificates.contains(&large));
-    // Simulate a damaged/externally-written database that bypassed K-4's mutation capacity gate.
+    // Simulate database corruption that bypasses the sync write capacity check.
     for _ in 0..63 {
         insert_certificate(
             &f,

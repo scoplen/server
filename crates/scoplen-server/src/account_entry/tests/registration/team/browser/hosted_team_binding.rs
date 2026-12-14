@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Mounted native D-181 routes with real Account sessions and certificate-verified HTTPS.
+//! Hosted Team binding with real Account sessions and certificate-verified HTTPS.
 
 use axum::{body::Body, http::Request};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};

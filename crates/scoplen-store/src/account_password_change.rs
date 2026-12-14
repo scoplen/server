@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! D-152 ordinary native password change and explicit immutable historical confirmation.
+//! Native password changes and confirmation of immutable change records.
 //!
 //! The native adapter owns actual-source and HTTP metadata admission plus the bounded proof
 //! permit. This coordinator owns structural decoding, private admission, current CAS/proofs,

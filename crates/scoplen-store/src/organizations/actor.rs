@@ -47,7 +47,7 @@ pub trait OrganizationPrincipal: sealed::Sealed + Sync {
         }
     }
 
-    /// The native Device UUID or the server-owned browser-family UUID for K-1 writes.
+    /// The native Device UUID or the server-owned browser-family UUID for object writes.
     fn writer_id(&self) -> [u8; 16] {
         match self.organization_actor() {
             OrganizationActorRef::Device(value) => value.device_id,
@@ -63,7 +63,7 @@ pub trait OrganizationPrincipal: sealed::Sealed + Sync {
         }
     }
 
-    /// Whether the actor can use only D-140's explicitly mapped inventory types.
+    /// Whether the actor is restricted to inventory types explicitly mapped for browsers.
     fn is_account_browser(&self) -> bool {
         matches!(self.organization_actor(), OrganizationActorRef::AccountBrowser(_))
     }

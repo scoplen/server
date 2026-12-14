@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Authenticated HTTP/CBOR adapter for the K-4 sync service.
+//! Authenticated HTTP/CBOR adapter for the sync service.
 //!
 //! This module owns request validation, wire decoding, storage error mapping, and response
 //! encoding. It deliberately does not implement identity. A deployment must provide an
@@ -34,8 +34,8 @@ use scoplen_store::{
 };
 use uuid::{Uuid, Variant};
 
-/// Default request-body budget. Object writes use their explicit deployment limit;
-/// other routes retain their independent K-4 bounds.
+/// Default request-body budget. Object writes use a deployment limit.
+/// Other routes enforce their own sync protocol limits.
 pub const MAX_REQUEST_BYTES: usize = storage::MAX_BATCH_BYTES;
 
 /// Maximum size of the first WebSocket message handed to the notification authenticator.
@@ -51,7 +51,7 @@ pub use scoplen_store::sync_write_admission::{
     WRITE_BURST, WRITE_REQUESTS_PER_SECOND, WriteRateLimits,
 };
 
-/// Positive, platform-representable deployment bounds for the complete K-4 write exchange.
+/// Positive, platform-representable deployment bounds for a complete sync write.
 #[allow(clippy::struct_field_names)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WriteBodyLimits {
@@ -253,7 +253,7 @@ impl AuthFailure {
     /// # Errors
     ///
     /// Returns an error when the code is not a valid dotted lower-case code or a required text
-    /// field is empty. The identity service should use a code from the K-3 registry.
+    /// field is empty. The identity service should use a registered API error code.
     pub fn new(
         status: StatusCode,
         code: impl Into<String>,
@@ -808,7 +808,7 @@ impl SyncBackend {
     );
 }
 
-/// Build the supported K-4 router with an explicit authentication implementation.
+/// Build the sync router with an explicit authentication implementation.
 pub fn router<A: SyncAuthenticator>(store: impl Into<SyncBackend>, authenticator: A) -> Router {
     router_with_notifications(store, authenticator, NotificationHub::default())
 }
@@ -866,10 +866,10 @@ pub fn personal_router_with_notifications<A: SyncAuthenticator>(
     })
 }
 
-/// Mount the D-171 candidate for Device creation, discovery and key retrieval.
+/// Build the shared-vault router for creation, discovery and key retrieval by Devices.
 ///
-/// The application listener may mount this profile only after the remaining Sharing
-/// authority, rotation and operational gates in the specification are satisfied.
+/// Keep this profile off the application listener until the deployment enforces
+/// all shared-vault authorization, key rotation and operational requirements.
 pub fn shared_vault_candidate_router<A: SyncAuthenticator>(
     store: impl Into<SyncBackend>,
     authenticator: A,
