@@ -4,6 +4,7 @@ Report suspected vulnerabilities privately to `scoplen-security@plystra.com`. Do
 public issue or include credentials, private keys, setup links, customer data, or deployment
 details in a report that is not addressed to the security contact.
 
-The current repository is an exploration baseline. The first-run material and listener are not a
-complete production deployment until the applicable roadmap gates, deployment checks, and
-independent security review are complete.
+Scoplen Server is in exploration. Use an isolated network for evaluation and
+keep setup output private. The default [Personal deployment](docs/personal-container.md)
+allows account registration on all interfaces. Restrict access before starting
+the service and [back up the complete deployment](docs/operations.md) before upgrades.

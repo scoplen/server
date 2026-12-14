@@ -6,8 +6,9 @@ bundled native Console, direct HTTPS listener, local key management and filesyst
 PostgreSQL has its own persistent volume and no published host port. The server starts after
 the database healthcheck succeeds and applies its normal PostgreSQL migrations.
 
-Maturity remains Exploration. This entry does not provide high availability, MinIO, encrypted
-backup/restore, a SQLite-to-PostgreSQL migration, signed release images or the complete V12 gate.
+Use this profile for a new trial deployment. It provides a single database
+instance without high availability, built-in encrypted archives or automatic
+migration of an existing SQLite database.
 
 ## Configure a new deployment
 
@@ -18,15 +19,15 @@ public port, bind address, team-creation policy and private TLS directory as doc
 
 Set the additional required `SCOPLEN_POSTGRES_PASSWORD` in `deploy/.env` to a newly generated
 private random password of at least 32 bytes, encoded as hexadecimal. For example,
-`openssl rand -hex 32` generates an appropriate value; put its output only in the private
+`openssl rand -hex 32` generates an appropriate value. Put its output only in the private
 environment file. This override interpolates the password into a PostgreSQL URL, so arbitrary
 punctuation must not be used. There is no default password. The database and initial role are
-both named `scoplen`; the official PostgreSQL image initializes that role as its administrator.
+both named `scoplen`. The official PostgreSQL image initializes that role as its administrator.
 This database is dedicated to this deployment.
 
 Keep the environment file, Docker access and command output private. Rendered Compose
 configuration and container inspection include the database credential. Use `config --quiet`
-when checking configuration rather than printing or uploading the rendered document.
+to check configuration. Avoid printing or uploading the rendered document.
 
 ```text
 docker compose --env-file deploy/.env -f deploy/compose.personal.yaml -f deploy/compose.postgres.yaml config --quiet
@@ -38,7 +39,7 @@ The override pins the official PostgreSQL 17.11 Alpine image by digest. Its defa
 name is `scoplen-postgres`, distinct from the SQLite entry. Use both Compose files in the
 same order for every operation. For another independent deployment, pass the same explicit
 `--project-name` in every command so both named volumes remain separate. Missing public host,
-TLS directory or database password stops Compose before startup; the existing TLS directory
+TLS directory or database password stops Compose before startup. The existing TLS directory
 must contain `fullchain.pem` and `private-key.pem`, readable by server UID 65532.
 
 Start with a new project and empty volumes. Changing the storage backend does not copy an
@@ -47,7 +48,7 @@ or attach an existing database to new deployment keys.
 
 ## Verify and sign in
 
-Check the configured public HTTPS origin with normal certificate and hostname verification:
+Check the public HTTPS origin with certificate and hostname verification enabled.
 
 ```text
 curl --fail --show-error https://sync.example.com:8443/healthz
@@ -55,11 +56,10 @@ curl --fail --show-error https://sync.example.com:8443/readyz
 ```
 
 For a private CA, add `--cacert <trusted-ca.pem>`. `/readyz` checks the actual database and
-object store; the PostgreSQL startup healthcheck alone does not establish API readiness.
+object store. The PostgreSQL startup healthcheck alone does not establish API readiness.
 Verify the native Account entry at `/` and the Operator entries at `/setup` and `/operator`.
-Use the same first Operator setup, fresh
-Passkey sign-in and explicit sign-out procedure as the Personal entry. To read the private
-one-time setup link:
+Read the one-time link in a private terminal, then follow the
+[Operator passkey setup](personal-container.md#first-operator-session).
 
 ```text
 docker compose --env-file deploy/.env -f deploy/compose.personal.yaml -f deploy/compose.postgres.yaml logs server
@@ -67,13 +67,11 @@ docker compose --env-file deploy/.env -f deploy/compose.personal.yaml -f deploy/
 
 The console has no Account registration or new Device admission form. Native clients use the
 same password Account and encrypted Personal synchronization APIs on either database. Team
-creation defaults to disabled; set `SPL_ORGANIZATIONS_ALLOW_CREATION=true` and recreate the
+creation defaults to disabled. Set `SPL_ORGANIZATIONS_ALLOW_CREATION=true` and recreate the
 server to opt in. Named-recipient invitations, membership administration, typed team inventory
-and persisted policies use the same native APIs as SQLite. Shared vaults retain their own
-roadmap outcomes.
+and persisted policies use the same native APIs as SQLite. See [team setup](teams.md).
 
-Read-only diagnosis and pending Operator setup recovery use the existing bundled CLI with
-both Compose files:
+Use both Compose files when running diagnostics or recovering a pending setup link.
 
 ```text
 docker compose --env-file deploy/.env -f deploy/compose.personal.yaml -f deploy/compose.postgres.yaml exec -T server /app/splctl doctor
@@ -82,7 +80,7 @@ docker compose --env-file deploy/.env -f deploy/compose.personal.yaml -f deploy/
 
 The configured public origin must be reachable from the container for `doctor`. Provision
 `ca.pem` in the TLS directory and pass `--ca-certificate /run/scoplen/tls/ca.pem` when using
-a private CA. The reissue command is only for incomplete setup; it does not reset Accounts
+a private CA. The reissue command is only for incomplete setup. It does not reset Accounts
 or reopen completed setup.
 
 ## Restart, retained state and upgrades
@@ -94,7 +92,7 @@ docker compose --env-file deploy/.env -f deploy/compose.personal.yaml -f deploy/
 
 The `postgres-data` volume retains the relational database. The inherited `data` volume retains
 the deployment encryption key, audit signer, internal CA and filesystem objects. Both are
-required to retain the same deployment. `down` retains both volumes; adding `--volumes`
+required to retain the same deployment. `down` retains both volumes. Adding `--volumes`
 permanently deletes them. Keep the external TLS directory and private environment file as well.
 
 The PostgreSQL image applies `POSTGRES_PASSWORD` only when initializing an empty database.
@@ -108,7 +106,7 @@ keys, delete volumes or initialize a replacement database to resolve a readiness
 
 Before an upgrade, retain the matching server image and a consistent offline copy of both
 volumes, the environment file and external TLS material. Stop both services cleanly before
-copying their volumes. PostgreSQL storage is version-specific; a PostgreSQL major upgrade
+copying their volumes. PostgreSQL storage is version-specific. A PostgreSQL major upgrade
 requires its own supported database migration procedure. The server's SQLite pre-migration
-snapshots do not apply to PostgreSQL. Automated backup, encrypted archives and restoration
-remain unimplemented, so keep this a trial deployment until those gates are complete.
+snapshots do not apply to PostgreSQL. Use PostgreSQL backup tools and test restoration
+with the original deployment keys and filesystem objects.
