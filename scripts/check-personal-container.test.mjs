@@ -24,6 +24,7 @@ import { publicationMarker } from "./check-personal-container-publication.mjs";
 import {
   assertAccountAcceptance,
   assertBackupAcceptance,
+  assertConsoleEntry,
   assertDoctorAcceptance,
   assertDailyCapture,
   assertDailyEvents,
@@ -626,6 +627,16 @@ test("bundled asset verification admits WebAssembly with its required response t
     "assets/module.wasm.map",
   ])
     assert.throws(() => consoleAssetContentType(path));
+});
+
+test("a fallback page or unreferenced chunk cannot pass the hosted Team entry check", () => {
+  const path = "assets/entry.client-123.js";
+  const index = Buffer.from(`<script type="module" src="/${path}"></script>`);
+  const entry = { path, body: Buffer.from('routes = ["/bind-team"]') };
+  assertConsoleEntry(index, entry);
+  assert.throws(() => assertConsoleEntry(index, undefined));
+  assert.throws(() => assertConsoleEntry(Buffer.from("<html></html>"), entry));
+  assert.throws(() => assertConsoleEntry(index, { path, body: Buffer.from('routes = ["/"]') }));
 });
 
 function teamTestDriver(fixture, source, signal, observe = () => {}) {

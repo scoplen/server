@@ -20,7 +20,7 @@ const MAX_ASSET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WASM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types scoplen-browser-worker";
-const UNAVAILABLE: &str = "The Scoplen console is unavailable. Build it with pnpm --dir web/console build and configure console.assets_dir (SPL_CONSOLE_ASSETS_DIR) to the shipped dist directory. Public APIs remain available.\n";
+const UNAVAILABLE: &str = "The Scoplen Console is unavailable. Ask the operator to install the complete Console bundle, set console.assets_dir (SPL_CONSOLE_ASSETS_DIR) to the directory containing manifest.json and restart the API role. Public APIs remain available.\n";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

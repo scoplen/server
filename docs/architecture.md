@@ -79,10 +79,12 @@ clients can reconnect and pull missed changes.
 
 ## Console assets
 
-The container serves assets from `/app/console`. Outside the container,
-`console.assets_dir` defaults to `web/console/dist` relative to the working
-directory. To serve a separate [Console](https://github.com/scoplen/console)
-build, set `SPL_CONSOLE_ASSETS_DIR` to its absolute `dist` directory. Restart
+The default container serves the independent [Console](https://github.com/scoplen/console)
+from `/app/console`. Its image labels identify the Console and browser protocol
+revisions. See [offline delivery and rollback](personal-container.md#offline-console-delivery-and-rollback).
+Outside the container, set `SPL_CONSOLE_ASSETS_DIR` to the absolute path of
+the extracted Console bundle. The unconfigured relative path remains
+`web/console/dist` for existing installations. Restart
 the API role after replacing the build. It checks the asset manifest at
 startup. Missing or invalid assets return HTTP 503 on Console routes while
 API and readiness checks can still succeed.

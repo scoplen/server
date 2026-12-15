@@ -136,6 +136,12 @@ export function consoleAssetContentType(path) {
   }[path.split(".").at(-1)];
 }
 
+export function assertConsoleEntry(index, entry) {
+  assert(index && entry, "missing independent Console entry");
+  assert(index.includes(`src="/${entry.path}"`), "entry script is not loaded");
+  assert(entry.body.includes("/bind-team"), "hosted Team route missing");
+}
+
 export function assertDoctorAcceptance(result, healthy) {
   assert.equal(
     result.error ? result.error.code : 0,
@@ -1437,6 +1443,8 @@ export async function checkPersonalContainer(driverPath, doctorPath) {
     );
     assert.equal(manifest.version, 1);
     assert(manifest.assets.length > 0 && manifest.assets.length <= 256);
+    let index;
+    let entry;
     for (const asset of manifest.assets) {
       const contentType = consoleAssetContentType(asset.path);
       const response = await request(
@@ -1454,8 +1462,18 @@ export async function checkPersonalContainer(driverPath, doctorPath) {
         asset.sha256,
       );
       assert.equal(response.headers["cache-control"], "no-store");
+      if (asset.path === "index.html") index = response.body;
+      if (/^assets\/entry\.client-[\w.-]+\.js$/.test(asset.path)) {
+        assert(!entry, "duplicate Console entry script");
+        entry = { path: asset.path, body: response.body };
+      }
     }
-    assert.equal((await request(origin, "/setup", ca)).status, 200);
+    assertConsoleEntry(index, entry);
+    for (const path of ["/setup", "/operator", "/join-team", "/bind-team"]) {
+      const response = await request(origin, path, ca);
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.body, index);
+    }
     await docker([
       "cp",
       `${container}:/app/console/licenses`,
@@ -1464,6 +1482,9 @@ export async function checkPersonalContainer(driverPath, doctorPath) {
     for (const name of [
       "react",
       "react-dom",
+      "react-router",
+      "lucide-react",
+      "scoplen-serif-sc-OFL",
       "@fontsource-variable-inter",
       "@fontsource-variable-lora",
       "@fontsource-variable-jetbrains-mono",

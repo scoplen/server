@@ -62,6 +62,31 @@ image directory's UID/GID 65532 and mode `0700`. It retains the database, deploy
 key, audit signer, internal CA, and local objects. An existing volume keeps its existing
 ownership and contents. Do not replace a deployment's keys or database to work around an error.
 
+## Offline Console delivery and rollback
+
+The default image includes [Console 50196cf](https://github.com/scoplen/console/tree/50196cf75205bdc5a02271a70f0621a7b764c7f8).
+The build checks the source archive digest and typechecks against the Server API.
+No separate frontend process or connection to a public CDN is needed at runtime.
+
+For an offline Docker installation, build the image on a connected machine.
+Transfer the output of `docker image save --output scoplen-server.tar scoplen-server:local`
+and verify its SHA-256 against a trusted copy before `docker image load --input scoplen-server.tar`.
+Follow the normal TLS and data-volume setup, then use `up --detach --no-build`.
+Keep the previous image under its own tag.
+
+To deliver only the static Console to an existing compatible Server, run
+`docker buildx build --target console-bundle --output type=local,dest=./console-bundle .`
+into a fresh directory. Transfer the entire directory with its manifest and
+licenses. Verify its digest independently before installation. Use a versioned
+directory and set `SPL_CONSOLE_ASSETS_DIR` to its absolute path, or mount it
+read-only at `/app/console` in the container. Restart the API role and check
+the pages below. To roll back, restore the previous asset path or mount and
+restart the API role. No database restore is needed for an asset change.
+
+The `runtime-legacy` Docker target also builds the same Server with its
+previous frontend. That fallback lacks the hosted Team approval screen.
+Restore the independent bundle before submitting a new binding request.
+
 ## Check connectivity
 
 Check the HTTPS listener from a host with DNS and certificate trust configured.
@@ -75,7 +100,9 @@ Use the configured host/port. For a private certificate authority, supply its tr
 `--cacert`. Certificate hostname verification must remain enabled. Readiness checks the actual
 database and object store. The distroless image has no shell or curl. Configuration validation
 is not a replacement for these readiness requests. The native Console's Account entry
-at `/` and Operator entries at `/setup` and `/operator` must also load. Missing or invalid
+at `/`, Operator entries at `/setup` and `/operator`, invitations at `/join-team`
+and the hosted approval screen at `/bind-team` must also load. Without a valid
+request link, the approval screen must reject the request. Missing or invalid
 console assets return 503 independently of `/readyz`.
 
 Run the read-only diagnostic command from inside the container.

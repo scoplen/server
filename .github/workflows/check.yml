@@ -48,7 +48,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   console:
-    name: Console checks
+    name: Fallback Console checks
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -111,7 +111,7 @@ jobs:
           install -m 0700 target/debug/examples/personal_live_bootstrap "$RUNNER_TEMP/personal_live_bootstrap"
           install -m 0700 target/debug/splctl "$RUNNER_TEMP/splctl"
           cargo clean
-      - name: Verify the Personal container, SQLite upgrade and offline recovery
+      - name: Verify the independent Console, Personal container, SQLite upgrade and offline recovery
         run: node scripts/check-personal-container.mjs --bootstrap-driver "$RUNNER_TEMP/personal_live_bootstrap" --doctor-cli "$RUNNER_TEMP/splctl"
 
   postgres-schema:

@@ -56,7 +56,7 @@ async fn real_http_serves_only_manifest_paths_with_strict_headers() {
     let root = directory();
     fixture(&root).await;
     let router = router(&root, true).await;
-    for path in ["/", "/operator", "/setup", "/join-team"] {
+    for path in ["/", "/operator", "/setup", "/join-team", "/bind-team"] {
         let response = get(router.clone(), path).await;
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         for header in [
@@ -156,11 +156,12 @@ async fn missing_console_keeps_real_api_health_and_readiness_independent() {
         true,
     )
     .merge(router(&root.join("missing-assets"), true).await);
-    for path in ["/", "/operator", "/setup", "/join-team"] {
+    for path in ["/", "/operator", "/setup", "/join-team", "/bind-team"] {
         let response = get(router.clone(), path).await;
         assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"));
         assert!(response.contains("cache-control: no-store"));
-        assert!(response.contains("pnpm --dir web/console build"));
+        assert!(response.contains("SPL_CONSOLE_ASSETS_DIR"));
+        assert!(response.contains("manifest.json"));
         assert!(!response.contains(&root.to_string_lossy().into_owned()));
     }
     for path in ["/healthz", "/readyz", "/metrics"] {

@@ -3,6 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$ServerBinary,
     [Parameter(Mandatory)][string]$FixtureBinary,
+    [string]$ConsoleDirectory,
+    [string]$RollbackConsoleDirectory,
     [switch]$PersonalOnly
 )
 
@@ -10,6 +12,14 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if (-not $IsWindows) { throw 'This controller requires PowerShell on Windows.' }
 if (Get-ChildItem Env:SPL_*) { throw 'Unset all SPL_* environment overrides before starting the fixture.' }
+if ([bool]$ConsoleDirectory -ne [bool]$RollbackConsoleDirectory) {
+    throw 'Specify both the independent and rollback Console bundles.'
+}
+if ($ConsoleDirectory) {
+    $ConsoleDirectory = (Resolve-Path -LiteralPath $ConsoleDirectory).Path
+    $RollbackConsoleDirectory = (Resolve-Path -LiteralPath $RollbackConsoleDirectory).Path
+    if ($ConsoleDirectory -eq $RollbackConsoleDirectory) { throw 'Console paths must differ.' }
+}
 $serverPath = (Resolve-Path -LiteralPath $ServerBinary).Path
 $helperPath = (Resolve-Path -LiteralPath $FixtureBinary).Path
 $localAppData = (Resolve-Path -LiteralPath $env:LOCALAPPDATA).Path
@@ -22,10 +32,44 @@ $checkProcess = $null
 $complete = $false
 
 function Start-OwnedServer([string]$phase) {
-    Start-Process -FilePath $serverPath -WindowStyle Hidden -PassThru `
+    $options = @{}
+    if ($ConsoleDirectory) {
+        $assets = if ($phase -eq 'after') { $RollbackConsoleDirectory } else { $ConsoleDirectory }
+        $options.Environment = @{ SPL_CONSOLE_ASSETS_DIR = $assets }
+    }
+    Start-Process -FilePath $serverPath -WindowStyle Hidden -PassThru @options `
         -ArgumentList @('--config', ('"{0}"' -f $config)) `
         -RedirectStandardOutput (Join-Path $fixture "server-$phase.log") `
         -RedirectStandardError (Join-Path $fixture "server-$phase-error.log")
+}
+
+function Test-OwnedConsole([string]$directory, [int]$port, [bool]$independent) {
+    $manifest = Get-Content -Raw -LiteralPath (Join-Path $directory 'manifest.json') | ConvertFrom-Json
+    $entry = @($manifest.assets | Where-Object path -eq 'index.html')
+    if ($manifest.version -ne 1 -or $entry.Count -ne 1) { throw 'Invalid Console manifest.' }
+    $received = Join-Path $parent 'received.bin'
+    $binding = $false
+    foreach ($asset in $manifest.assets) {
+        if ($asset.path -eq 'index.html') {
+            $paths = @('/', '/operator', '/setup', '/join-team', '/bind-team')
+        } elseif ($asset.path -cmatch '^assets/[A-Za-z0-9_.-]+\.(js|css|woff2|wasm)$') {
+            $paths = @('/' + $asset.path)
+        } else { throw 'Invalid Console asset path.' }
+        foreach ($path in $paths) {
+            $status = curl.exe --silent --fail --max-time 10 --noproxy '*' --ssl-revoke-best-effort `
+                --resolve "localhost:${port}:127.0.0.1" --cacert $ca --output $received `
+                --write-out '%{http_code}' "https://localhost:$port$path"
+            if ($LASTEXITCODE -ne 0 -or $status -ne '200' -or
+                (Get-FileHash -LiteralPath $received -Algorithm SHA256).Hash -ne $asset.sha256) {
+                throw "Installed Console integrity check failed at $path."
+            }
+            if ($path -cmatch '^/assets/entry\.client-[\w.-]+\.js$') {
+                $binding = [IO.File]::ReadAllText($received).Contains('/bind-team')
+            }
+        }
+    }
+    if ($binding -ne $independent) { throw 'Unexpected hosted Team entry in the installed Console.' }
+    Write-Output "Verified five HTTPS entry points and $($manifest.assets.Count) manifest assets. Independent Console: $independent."
 }
 
 function Stop-OwnedProcess([System.Diagnostics.Process]$process) {
@@ -70,6 +114,7 @@ try {
 
     $serverProcess = Start-OwnedServer 'before'
     Wait-OwnedServer $serverProcess $port
+    if ($ConsoleDirectory) { Test-OwnedConsole $ConsoleDirectory $port $true }
     & $helperPath bootstrap $fixture --server-log (Join-Path $fixture 'server-before.log')
     if ($LASTEXITCODE -ne 0) { throw 'Public Operator bootstrap failed.' }
 
@@ -89,6 +134,7 @@ try {
     Stop-OwnedProcess $serverProcess
     $serverProcess = Start-OwnedServer 'after'
     Wait-OwnedServer $serverProcess $port
+    if ($ConsoleDirectory) { Test-OwnedConsole $RollbackConsoleDirectory $port $false }
     $after = $serverProcess.Id
     $resumeSignal = Join-Path $fixture "$checkpoint.resume"
     $pendingSignal = "$resumeSignal.pending"
@@ -120,6 +166,12 @@ try {
         foreach ($field in $receipts[$name]) {
             if ($receipt[$field] -isnot [bool] -or -not $receipt[$field]) { throw "Unverified field in $name." }
         }
+    }
+    if ($ConsoleDirectory) {
+        Stop-OwnedProcess $serverProcess
+        $serverProcess = Start-OwnedServer 'restored'
+        Wait-OwnedServer $serverProcess $port
+        Test-OwnedConsole $ConsoleDirectory $port $true
     }
     if ($PersonalOnly) {
         Write-Output "Isolated Personal-only restart passed ($before -> $after). Existing encrypted data, cross-Device writes and team creation denial were verified."

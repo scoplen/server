@@ -22,10 +22,26 @@ RSA release with the next compatible SSH library upgrade.
 
 ## Build and sign-off
 
-For the bundled Console, `pnpm --dir web/console prepare:browser` requires the pinned
+The default Docker target builds the pinned independent Console. Update the
+archive URL, SHA-256, browser revision check and image labels together.
+Run the [bundle export](docs/personal-container.md#offline-console-delivery-and-rollback)
+and `node --test scripts/check-personal-container.test.mjs`. The Server's
+generated API types also typecheck the independent frontend during the build.
+
+For the fallback Console, `pnpm --dir web/console prepare:browser` requires the pinned
 Rust toolchain with `wasm32-unknown-unknown`, wasm-bindgen-cli 0.2.129 and a native C
 toolchain. On Linux install Clang and LLVM as well. Build the assets using
 `pnpm --dir web/console build` after preparation.
+
+On Windows with PowerShell 7.4 or later, run the isolated HTTPS restart
+check after building both bundles. Use the actual Cargo target directory
+in place of `target` if it differs. The check validates every asset and
+the five entry paths through a switch to the fallback and back.
+
+```powershell
+cargo build --locked -p scoplen-server --bin spl-server --example personal_live_bootstrap
+./scripts/test-native-personal-restart.ps1 -ServerBinary target/debug/spl-server.exe -FixtureBinary target/debug/examples/personal_live_bootstrap.exe -ConsoleDirectory ./console-bundle -RollbackConsoleDirectory ./web/console/dist
+```
 
 Use `type(scope): description` for commit subjects, with a lowercase type and scope.
 Sign off each commit with `git commit -s` to certify your contribution under the
