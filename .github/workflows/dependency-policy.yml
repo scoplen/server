@@ -1,0 +1,32 @@
+name: Dependency policy
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.16.0
+      - name: Install pinned audit tools
+        run: |
+          npm install --global pnpm@11.8.0
+          cargo install --locked cargo-audit@0.22.2
+      - name: Audit all Rust dependencies and validate known paths
+        run: |
+          cargo metadata --locked --all-features --format-version 1 > /dev/null
+          node --test scripts/check-advisories.test.mjs
+          node scripts/check-advisories.mjs
+      - name: Audit the Console including build tools
+        run: pnpm audit --audit-level high

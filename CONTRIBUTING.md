@@ -5,6 +5,23 @@ Read the [project principles](PROJECT_PRINCIPLES.md) and run the checks in
 Coordinate wire format changes through [Scoplen Proto](https://github.com/scoplen/proto).
 Keep the Rust dependencies and generated browser types on the same pinned revision.
 
+## Dependency checks
+
+Run `cargo install --locked cargo-audit@0.22.2` once, then run
+`node --test scripts/check-advisories.test.mjs`, `node scripts/check-advisories.mjs`
+and `pnpm audit --audit-level high` from the root. CI runs these checks daily
+and on every change. Review lower-severity notices with `pnpm audit`.
+
+Raw `cargo audit` still reports [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html).
+The check reports both findings and verifies their dependency paths. The
+optional SQLx MySQL dependency on RSA 0.9.10 must stay outside the resolved
+build. RSA 0.10.0-rc.19 is limited to the pinned SSH key library. The
+Server verifies public SSH keys and signs user certificates with Ed25519.
+Reassess before adding any private RSA operations. Move to the patched
+RSA release with the next compatible SSH library upgrade.
+
+## Build and sign-off
+
 For the bundled Console, `pnpm --dir web/console prepare:browser` requires the pinned
 Rust toolchain with `wasm32-unknown-unknown`, wasm-bindgen-cli 0.2.129 and a native C
 toolchain. On Linux install Clang and LLVM as well. Build the assets using
