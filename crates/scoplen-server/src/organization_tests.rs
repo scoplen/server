@@ -36,7 +36,7 @@ async fn mount(f: &mut Fixture, allow_creation: bool) {
         scoplen_sync::http::ReadBodyLimits::default(),
         scoplen_sync::notify::NotificationHub::default(),
         crate::AccountSettings::default(),
-        crate::OrganizationSettings { allow_creation },
+        crate::OrganizationSettings { enabled: allow_creation, allow_creation },
         crate::EnterpriseIdentitySettings::default(),
         crate::runtime::test_audit_verification_key(),
     );

@@ -406,7 +406,7 @@ macro_rules! candidate {
             ORIGIN.into(),
             backend.clone(),
             kms.clone(),
-            crate::OrganizationSettings { allow_creation: true },
+            crate::OrganizationSettings { enabled: true, allow_creation: true },
             crate::EnterpriseIdentitySettings::default(),
             scoplen_sync::notify::NotificationHub::default(),
             scoplen_sync::http::ReadBodyLimits::default(),

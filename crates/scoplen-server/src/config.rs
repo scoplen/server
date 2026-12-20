@@ -16,7 +16,7 @@ use scoplen_store::{
     sync::SyncCardinalityLimits,
 };
 use scoplen_sync::http::{ReadBodyLimits, WriteBodyLimits, WriteRateLimits};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
 use crate::roles::resolve_roles;
@@ -199,6 +199,7 @@ impl Config {
         let origin = self.public_origin()?;
         self.hosted_personal_services()?;
         self.hosted_team_profile(&origin)?;
+        self.organizations.validate()?;
         if self.server.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("server.data_dir must not be empty".into()));
         }
@@ -604,21 +605,59 @@ impl AccountSettings {
 }
 
 /// Account self-service team creation policy, independent of existing membership discovery.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct OrganizationSettings {
+    /// Whether organization and team functionality is available on this deployment.
+    pub enabled: bool,
     /// Permit new teams; existing memberships and creation confirmations remain available.
     pub allow_creation: bool,
 }
 
+impl<'de> Deserialize<'de> for OrganizationSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct RawOrganizationSettings {
+            enabled: Option<bool>,
+            allow_creation: bool,
+        }
+
+        let raw = RawOrganizationSettings::deserialize(deserializer)?;
+        // Configurations written before the explicit capability flag used allow_creation as the
+        // only team setting. Preserve that deployment behavior when enabled is omitted, while
+        // still letting a new config explicitly disable the feature.
+        Ok(Self {
+            enabled: raw.enabled.unwrap_or(raw.allow_creation),
+            allow_creation: raw.allow_creation,
+        })
+    }
+}
+
 impl OrganizationSettings {
     fn apply_environment(&mut self) -> Result<(), ConfigError> {
+        if let Some(value) = env_value("SPL_ORGANIZATIONS_ENABLED") {
+            self.enabled = value.parse().map_err(|_| {
+                ConfigError::Invalid("SPL_ORGANIZATIONS_ENABLED must be true or false".into())
+            })?;
+        }
         if let Some(value) = env_value("SPL_ORGANIZATIONS_ALLOW_CREATION") {
             self.allow_creation = value.parse().map_err(|_| {
                 ConfigError::Invalid(
                     "SPL_ORGANIZATIONS_ALLOW_CREATION must be true or false".into(),
                 )
             })?;
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.allow_creation && !self.enabled {
+            return Err(ConfigError::Invalid(
+                "organizations.allow_creation requires organizations.enabled = true".into(),
+            ));
         }
         Ok(())
     }
@@ -1134,15 +1173,26 @@ mod tests {
         assert_eq!(config.console.assets_dir, PathBuf::from("web/console/dist"));
         assert!(config.accounts.registration_enabled);
         assert_eq!(config.accounts.used_account_id_limit, 1_048_576);
+        assert!(!config.organizations.enabled);
         assert!(!config.organizations.allow_creation);
     }
 
     #[test]
     fn organization_creation_requires_an_explicit_boolean_setting() {
-        let config: Config = toml::from_str("[organizations]\nallow_creation = true\n")
-            .expect("organization creation policy");
+        let config: Config =
+            toml::from_str("[organizations]\nenabled = true\nallow_creation = true\n")
+                .expect("organization creation policy");
         config.validate().expect("creation policy is valid");
+        assert!(config.organizations.enabled);
         assert!(config.organizations.allow_creation);
+        let legacy: Config = toml::from_str("[organizations]\nallow_creation = true\n")
+            .expect("legacy organization creation policy");
+        assert!(legacy.organizations.enabled);
+        assert!(legacy.organizations.allow_creation);
+        let disabled: Config =
+            toml::from_str("[organizations]\nenabled = false\nallow_creation = true\n")
+                .expect("disabled organization policy parses");
+        assert!(disabled.validate().is_err());
         assert!(toml::from_str::<Config>("[organizations]\nallow_creation = 'true'\n").is_err());
     }
 

@@ -9,6 +9,7 @@ mod account_entry;
 mod account_profile;
 pub mod backup;
 mod backup_schedule;
+mod capabilities;
 mod config;
 mod console;
 pub mod deployment_lease;

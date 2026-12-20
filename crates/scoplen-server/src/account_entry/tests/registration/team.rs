@@ -141,7 +141,7 @@ impl Fixture {
             read_limits,
             notifications,
             AccountSettings { registration_enabled: true, ..AccountSettings::default() },
-            crate::OrganizationSettings { allow_creation: true },
+            crate::OrganizationSettings { enabled: true, allow_creation: true },
             enterprise_identity,
             audit_verification_key,
         )

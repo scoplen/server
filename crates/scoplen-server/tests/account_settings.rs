@@ -27,6 +27,7 @@ impl Fixture {
             .env("SPL_STORAGE_BACKEND", "sqlite")
             .env("SPL_ACCOUNTS_REGISTRATION_ENABLED", enabled)
             .env("SPL_ACCOUNTS_USED_ACCOUNT_ID_LIMIT", limit)
+            .env("SPL_ORGANIZATIONS_ENABLED", "true")
             .env("SPL_ORGANIZATIONS_ALLOW_CREATION", creation);
         #[cfg(windows)]
         {
