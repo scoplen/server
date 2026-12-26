@@ -19,6 +19,7 @@ use rustls::{ServerConfig, pki_types::PrivateKeyDer};
 use rustls_acme::{AcmeConfig, caches::DirCache};
 use scoplen_audit::{checkpoint_payload, deployment_checkpoint_payload};
 use scoplen_store::account_entry_admission::{AccountEntryCleanup, AccountEntryStateError};
+use scoplen_store::challenge_retention::{ChallengeCleanupError, ChallengeCleanupReport};
 use scoplen_store::kms::{AuditCheckpointSigner, LocalAuditSigner, LocalKeyFile};
 use scoplen_store::organizations::OrganizationStoreError;
 use scoplen_store::refresh_retention::{RefreshCleanupError, RefreshCleanupReport};
@@ -746,6 +747,9 @@ pub(crate) trait WorkerStoreBackend: Send + Sync {
     fn cleanup_refresh_families(
         &self,
     ) -> impl Future<Output = Result<RefreshCleanupReport, RefreshCleanupError>> + Send;
+    fn cleanup_auth_challenges(
+        &self,
+    ) -> impl Future<Output = Result<ChallengeCleanupReport, ChallengeCleanupError>> + Send;
     fn cleanup_organization_creation_receipts(
         &self,
     ) -> impl Future<Output = Result<u64, OrganizationStoreError>> + Send;
@@ -848,6 +852,11 @@ macro_rules! impl_worker_store_backend {
                 &self,
             ) -> impl Future<Output = Result<RefreshCleanupReport, RefreshCleanupError>> + Send {
                 <$store>::cleanup_refresh_families(self)
+            }
+            fn cleanup_auth_challenges(
+                &self,
+            ) -> impl Future<Output = Result<ChallengeCleanupReport, ChallengeCleanupError>> + Send {
+                <$store>::cleanup_auth_challenges(self)
             }
 
             fn cleanup_organization_creation_receipts(
@@ -1065,6 +1074,22 @@ async fn run_worker_role<S: WorkerStoreBackend + 'static>(
                 "refresh retention pass"
             ),
             Err(error) => error!(%error, role = "worker", "refresh retention pass failed"),
+        }
+        let challenges = tokio::select! {
+            biased;
+            () = shutdown_requested(&mut shutdown) => return Ok(()),
+            result = store.cleanup_auth_challenges() => result,
+        };
+        match challenges {
+            Ok(report) => info!(
+                role = "worker",
+                removed_device_challenges = report.device_challenges,
+                removed_operator_ceremonies = report.operator_ceremonies,
+                "authentication challenge retention pass"
+            ),
+            Err(error) => {
+                error!(%error, role = "worker", "authentication challenge retention pass failed");
+            }
         }
         let organization_cleanup = tokio::select! {
             biased;
@@ -3250,6 +3275,13 @@ mod tests {
             sqlx::query("INSERT INTO operator_credentials (credential_id,operator_id,user_handle,trusted_origin,rp_id,credential_version,credential_state,active,created_at_s) VALUES ($1,$1,$1,'https://refresh.example.test','refresh.example.test',1,$2,1,1)")
                 .bind(id.as_bytes().as_slice()).bind([1_u8].as_slice()).execute(store.pool()).await.expect("credential");
             let now=worker_now_ms().expect("clock");
+            sqlx::query("INSERT INTO device_auth_challenges (nonce_digest,device_id,issued_at_ms,expires_at_ms) VALUES ($1,$2,1,120001)")
+                .bind([1_u8;32].as_slice()).bind(id.as_bytes().as_slice())
+                .execute(store.pool()).await.expect("expired device challenge");
+            sqlx::query("INSERT INTO operator_ceremonies (ceremony_id,purpose,browser_jkt,trusted_origin,rp_id,issued_at_s,expires_at_s,state_version,library_state)
+                         VALUES ($1,2,$2,'https://refresh.example.test','refresh.example.test',1,301,1,$3)")
+                .bind(id.as_bytes().as_slice()).bind("a".repeat(43)).bind([1_u8].as_slice())
+                .execute(store.pool()).await.expect("expired login ceremony");
             for kind in ["device","operator"] {
                 for expires in [now-1,now+2_592_000_000_i64] {
                     let family=uuid::Uuid::now_v7();
@@ -3276,7 +3308,9 @@ mod tests {
                 loop {
                     let families:i64=sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM device_refresh_families)+(SELECT COUNT(*) FROM operator_refresh_families)")
                         .fetch_one(store.pool()).await.expect("observe refresh cleanup");
-                    if families==2 {break;}
+                    let challenges:i64=sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM device_auth_challenges)+(SELECT COUNT(*) FROM operator_ceremonies)")
+                        .fetch_one(store.pool()).await.expect("observe challenge cleanup");
+                    if families==2 && challenges==0 {break;}
                     assert!(!worker.is_finished(),"worker stays healthy");
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -3374,6 +3408,40 @@ mod tests {
         assert_worker_refresh_retention!(store, directory, true);
         cleanup_postgres_fixture(pool, schema).await;
         remove_test_directory(&directory).await;
+    }
+
+    #[cfg(feature = "postgres-integration")]
+    #[tokio::test]
+    async fn postgres_worker_skips_challenges_locked_by_authentication() {
+        let (url, pool, schema) = postgres_fixture().await;
+        let store = PostgresStore::connect(url.as_str()).await.expect("store");
+        let device = uuid::Uuid::now_v7();
+        for id in [1_u8, 2] {
+            sqlx::query("INSERT INTO device_auth_challenges (nonce_digest,device_id,issued_at_ms,expires_at_ms) VALUES ($1,$2,1,120001)")
+                .bind([id;32].as_slice()).bind(device.as_bytes().as_slice())
+                .execute(store.pool()).await.expect("expired challenge");
+        }
+        let mut authentication = store.pool().begin().await.expect("authentication");
+        sqlx::query(
+            "SELECT nonce_digest FROM device_auth_challenges WHERE nonce_digest=$1 FOR UPDATE",
+        )
+        .bind([1_u8; 32].as_slice())
+        .fetch_one(&mut *authentication)
+        .await
+        .expect("lock challenge");
+        let pass = tokio::time::timeout(Duration::from_secs(3), store.cleanup_auth_challenges())
+            .await
+            .expect("worker skips locked challenge")
+            .expect("cleanup");
+        assert_eq!(pass.device_challenges, 1);
+        authentication.rollback().await.expect("release device challenge");
+        assert_eq!(store.cleanup_auth_challenges().await.expect("next pass").device_challenges, 1);
+        assert_eq!(
+            store.cleanup_auth_challenges().await.expect("idle"),
+            ChallengeCleanupReport::default()
+        );
+        store.pool().close().await;
+        cleanup_postgres_fixture(pool, schema).await;
     }
 
     #[cfg(feature = "postgres-integration")]

@@ -60,6 +60,32 @@ to `false` to close new registrations while retaining existing sign-in.
 Team creation is a separate control. See [teams and enterprise identity](teams.md)
 for team permissions and optional EvenRel integration.
 
+### Authentication data and expiry
+
+The server checks expiry during authentication. Run the `worker` role even on
+quiet deployments to remove expired rows when nobody is signing in.
+
+| Stored data | Purpose | Validity or retention |
+| --- | --- | --- |
+| Account request challenges and password attempts | Bind one sign-in or account action to its original request | Up to 2 minutes |
+| Device identifier and challenge digest | Verify a fresh proof from that device | 2 minutes |
+| Operator passkey setup or login state, including browser binding | Verify the registration or login response | Up to 5 minutes. The initial setup link has its own one-hour limit. |
+| Account browser access token digest | Validate browser requests | 10 minutes |
+| Device, Operator and Account browser refresh families and token digests | Rotate sessions and detect replay, even for spent tokens | 30 days from initial sign-in. Rotation does not extend the deadline. |
+| Digest of each used Account ID | Prevent reuse of a former identity | Lifetime of this deployment, including after Account removal. The digest is pseudonymous. |
+
+The Worker checks at startup and every 30 seconds. Each pass removes up to
+128 expired device challenges and 128 expired Operator ceremonies. Watch
+`removed_device_challenges`, `removed_operator_ceremonies` and cleanup
+errors. Repeated full batches can indicate a backlog. Database locks,
+downtime or a backlog can delay removal without extending validity.
+
+These passes leave enrolled credentials, security audits and revocations
+intact. They cannot remove copies in [backup archives](operations.md).
+Before collecting data, disclose who operates your installation, the
+grounds for each use, your retention and backup schedules, who can read
+records and how to reach you about access or deletion.
+
 ## Encrypted sync
 
 Devices authenticate with their enrolled credentials and a proof bound to

@@ -21,6 +21,7 @@ pub mod account_registration;
 pub mod account_request_challenges;
 pub mod account_used_ids;
 pub mod audit;
+pub mod challenge_retention;
 pub mod deployment_audit;
 pub mod device_authentication;
 pub mod device_token_keys;

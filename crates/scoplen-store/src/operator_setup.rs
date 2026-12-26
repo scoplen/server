@@ -294,7 +294,7 @@ async fn sqlite_begin(
 ) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, sqlx::Error> {
     store.pool().begin_with("BEGIN IMMEDIATE").await
 }
-fn sqlite_lock(
+pub(crate) fn sqlite_lock(
     _: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 ) -> std::future::Ready<Result<(), sqlx::Error>> {
     std::future::ready(Ok(()))
@@ -304,7 +304,9 @@ async fn postgres_begin(
 ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
     store.pool().begin().await
 }
-async fn postgres_lock(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), sqlx::Error> {
+pub(crate) async fn postgres_lock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), sqlx::Error> {
     // Dedicated setup serialization precedes deployment-audit locking on every path.
     sqlx::query("SELECT pg_advisory_xact_lock(1396916048, 1330660690)").execute(&mut **tx).await?;
     Ok(())
