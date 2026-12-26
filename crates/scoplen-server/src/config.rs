@@ -604,13 +604,19 @@ impl AccountSettings {
     }
 }
 
-/// Account self-service team creation policy, independent of existing membership discovery.
-#[derive(Debug, Clone, Copy, Default)]
+/// Organization capability and Account self-service team creation policy.
+#[derive(Debug, Clone, Copy)]
 pub struct OrganizationSettings {
     /// Whether organization and team functionality is available on this deployment.
     pub enabled: bool,
     /// Permit new teams; existing memberships and creation confirmations remain available.
     pub allow_creation: bool,
+}
+
+impl Default for OrganizationSettings {
+    fn default() -> Self {
+        Self { enabled: true, allow_creation: false }
+    }
 }
 
 impl<'de> Deserialize<'de> for OrganizationSettings {
@@ -626,13 +632,10 @@ impl<'de> Deserialize<'de> for OrganizationSettings {
         }
 
         let raw = RawOrganizationSettings::deserialize(deserializer)?;
-        // Configurations written before the explicit capability flag used allow_creation as the
-        // only team setting. Preserve that deployment behavior when enabled is omitted, while
-        // still letting a new config explicitly disable the feature.
-        Ok(Self {
-            enabled: raw.enabled.unwrap_or(raw.allow_creation),
-            allow_creation: raw.allow_creation,
-        })
+        // Configurations written before the explicit capability flag had no way to disable
+        // existing team discovery. Keep those deployments available by default, while allowing
+        // a new config to explicitly disable the feature.
+        Ok(Self { enabled: raw.enabled.unwrap_or(true), allow_creation: raw.allow_creation })
     }
 }
 
@@ -653,7 +656,7 @@ impl OrganizationSettings {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    fn validate(self) -> Result<(), ConfigError> {
         if self.allow_creation && !self.enabled {
             return Err(ConfigError::Invalid(
                 "organizations.allow_creation requires organizations.enabled = true".into(),
@@ -1173,7 +1176,7 @@ mod tests {
         assert_eq!(config.console.assets_dir, PathBuf::from("web/console/dist"));
         assert!(config.accounts.registration_enabled);
         assert_eq!(config.accounts.used_account_id_limit, 1_048_576);
-        assert!(!config.organizations.enabled);
+        assert!(config.organizations.enabled);
         assert!(!config.organizations.allow_creation);
     }
 
@@ -1189,6 +1192,10 @@ mod tests {
             .expect("legacy organization creation policy");
         assert!(legacy.organizations.enabled);
         assert!(legacy.organizations.allow_creation);
+        let legacy_closed: Config = toml::from_str("[organizations]\nallow_creation = false\n")
+            .expect("legacy organization discovery policy");
+        assert!(legacy_closed.organizations.enabled);
+        assert!(!legacy_closed.organizations.allow_creation);
         let disabled: Config =
             toml::from_str("[organizations]\nenabled = false\nallow_creation = true\n")
                 .expect("disabled organization policy parses");

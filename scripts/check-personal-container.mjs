@@ -1045,6 +1045,7 @@ export async function checkPersonalContainer(driverPath, doctorPath) {
       SCOPLEN_HTTPS_PORT: String(port),
       SCOPLEN_BIND_ADDRESS: "127.0.0.1",
       SCOPLEN_TLS_DIRECTORY: join(fixture, "tls").replaceAll("\\", "/"),
+      SPL_ORGANIZATIONS_ENABLED: "true",
       SPL_ORGANIZATIONS_ALLOW_CREATION: "true",
     };
     const emptyEnv = join(directory, "compose.env");
@@ -1138,20 +1139,29 @@ export async function checkPersonalContainer(driverPath, doctorPath) {
     const compose = async (args, options = {}) =>
       await docker([...composeArgs, ...args], { ...options, environment });
     await compose(["config", "--quiet"]);
-    for (const value of [undefined, "true", "invalid"]) {
+    for (const value of [undefined, "true", "false", "invalid"]) {
       const rendering = { ...environment };
-      if (value === undefined)
+      if (value === undefined) {
+        delete rendering.SPL_ORGANIZATIONS_ENABLED;
         delete rendering.SPL_ORGANIZATIONS_ALLOW_CREATION;
-      else rendering.SPL_ORGANIZATIONS_ALLOW_CREATION = value;
+      } else {
+        rendering.SPL_ORGANIZATIONS_ENABLED = value;
+        rendering.SPL_ORGANIZATIONS_ALLOW_CREATION = value;
+      }
       const result = await docker(
         [...composeArgs, "config", "--format", "json"],
         {
           environment: rendering,
         },
       );
+      const rendered = JSON.parse(result.stdout).services.server.environment;
       assert.equal(
-        JSON.parse(result.stdout).services.server.environment
-          .SPL_ORGANIZATIONS_ALLOW_CREATION,
+        rendered.SPL_ORGANIZATIONS_ENABLED,
+        value ?? "true",
+        "Compose must preserve existing Team access when the flag is omitted",
+      );
+      assert.equal(
+        rendered.SPL_ORGANIZATIONS_ALLOW_CREATION,
         value ?? "false",
         "Compose must preserve the explicit creation policy for server validation",
       );

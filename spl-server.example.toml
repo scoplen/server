@@ -48,7 +48,10 @@ used_account_id_limit = 1048576
 # credential_digest = "replace-with-unpadded-base64url-sha256-of-the-raw-credential-bytes"
 
 [organizations]
-# Explicitly enable Account self-service team creation. Existing team discovery stays available.
+# Team and organization features are enabled by default for existing deployments. Set this to
+# false when this server should expose no team functionality to clients.
+enabled = true
+# Permit Account self-service team creation. Existing team discovery stays available.
 allow_creation = false
 
 # Optional issuer trust for Organization draft login tests. With no entries, tests are disabled.

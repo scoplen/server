@@ -1539,7 +1539,7 @@ pub(crate) fn api_router_with_notifications(
                 trusted_origin.clone(),
                 auth_backend.clone(),
                 key_management.clone(),
-                organizations.clone(),
+                organizations,
             ))
             .merge(crate::organizations::router(
                 trusted_origin.clone(),

@@ -24,6 +24,8 @@ registration_enabled = true
 used_account_id_limit = 1048576
 
 [organizations]
+# Preserve existing deployments. The Personal Compose example explicitly disables Teams.
+enabled = true
 allow_creation = false
 
 [storage.kms]

@@ -68,16 +68,15 @@ async fn read(State(state): State<CapabilityState>, request: Request<Body>) -> R
     if parts.uri.query().is_some() || to_bytes(body, 0).await.is_err() {
         return problem(StatusCode::BAD_REQUEST);
     }
-    let organizations = match OrganizationCapabilities::new(
+    let Ok(organizations) = OrganizationCapabilities::new(
         state.organizations.enabled,
         state.organizations.allow_creation,
-    ) {
-        Ok(value) => value,
-        Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE),
+    ) else {
+        return problem(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let body = match CapabilitiesResponse::new(organizations).and_then(|value| value.to_json()) {
-        Ok(value) => value,
-        Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE),
+    let Ok(body) = CapabilitiesResponse::new(organizations).and_then(|value| value.to_json())
+    else {
+        return problem(StatusCode::SERVICE_UNAVAILABLE);
     };
     response(StatusCode::OK, "application/json", body)
 }

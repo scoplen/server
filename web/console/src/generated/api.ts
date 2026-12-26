@@ -154,6 +154,8 @@ export interface components {
     CertificateHostRequest: CertificateHostRequest;
     CertificateHostGroupRequest: CertificateHostGroupRequest;
     CertificateIssuanceResponse: CertificateIssuanceResponse;
+    CapabilitiesResponse: CapabilitiesResponse;
+    OrganizationCapabilities: OrganizationCapabilities;
     AccountProfile: AccountProfile;
     AccountDeviceStatements: AccountDeviceStatements;
     AccountRequestChallengeRequest: AccountRequestChallengeRequest;
@@ -476,6 +478,18 @@ export interface AuditCheckpoint { sequence: string; head_hash: string; signed_a
 /** Coverage refers only to checkpoints included in the checked interval. */
 export interface AuditVerification { organization_id: string; from_sequence: string; to_sequence: string; checked_events: string; valid: boolean; failure_sequence: string | null; previous_hash: string | null; head_hash: string | null; checkpoint: AuditCheckpoint | null; uncheckpointed_from_sequence: string | null; [extension: string]: unknown; }
 // END GENERATED Audit
+/** Deployment-wide optional-service capability flags. */
+export interface CapabilitiesResponse {
+  organizations: OrganizationCapabilities;
+  [extension: string]: unknown;
+}
+
+/** Organization/team capability flags exposed by the deployment. */
+export interface OrganizationCapabilities {
+  enabled: boolean;
+  allow_creation: boolean;
+  [extension: string]: unknown;
+}
 // BEGIN GENERATED AccountProfile
 export interface AccountProfile {
   id: string;

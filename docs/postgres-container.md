@@ -67,8 +67,11 @@ docker compose --env-file deploy/.env -f deploy/compose.personal.yaml -f deploy/
 
 The console has no Account registration or new Device admission form. Native clients use the
 same password Account and encrypted Personal synchronization APIs on either database. Team
-creation defaults to disabled. Set `SPL_ORGANIZATIONS_ALLOW_CREATION=true` and recreate the
-server to opt in. Named-recipient invitations, membership administration, typed team inventory
+functionality stays enabled if the flag is omitted. The Personal example explicitly
+sets `SPL_ORGANIZATIONS_ENABLED=false`. To allow team creation, set both
+`SPL_ORGANIZATIONS_ENABLED=true` and `SPL_ORGANIZATIONS_ALLOW_CREATION=true`,
+then recreate the server. Named-recipient
+invitations, membership administration, typed team inventory
 and persisted policies use the same native APIs as SQLite. See [team setup](teams.md).
 
 Use both Compose files when running diagnostics or recovering a pending setup link.

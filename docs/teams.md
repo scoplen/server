@@ -1,7 +1,14 @@
 # Teams and enterprise identity
 
+The server advertises whether Organization and Team functionality is enabled at
+`GET /api/v1/capabilities`. Native clients hide Team controls when the response reports
+`organizations.enabled=false`. Operators can set `SPL_ORGANIZATIONS_ENABLED=false` for a
+personal-only deployment. Creating a team additionally requires
+`SPL_ORGANIZATIONS_ALLOW_CREATION=true`. Enabling creation with Teams disabled prevents startup.
+
 To create a team on the [single-node deployment](personal-container.md), set
-`SPL_ORGANIZATIONS_ALLOW_CREATION=true` in `deploy/.env` and recreate the service.
+`SPL_ORGANIZATIONS_ENABLED=true` and `SPL_ORGANIZATIONS_ALLOW_CREATION=true` in
+`deploy/.env` and recreate the service.
 The Account that creates a team becomes its first Owner. Its Personal vault stays
 separate, and the Owner receives no deployment Operator privileges. You can disable
 new team creation later without removing existing memberships.

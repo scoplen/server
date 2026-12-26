@@ -40,6 +40,7 @@ Run from the server repository root. Copy `deploy/.env.example` to `deploy/.env`
 | `SCOPLEN_TLS_DIRECTORY` | Absolute path of the existing private certificate directory. Required. |
 | `SCOPLEN_HTTPS_PORT` | Public HTTPS port mapped to container port 8443. Defaults to `8443`. |
 | `SCOPLEN_BIND_ADDRESS` | Host interface for the published port. Defaults to `0.0.0.0`. |
+| `SPL_ORGANIZATIONS_ENABLED` | The Personal example sets `false`. Omitting it keeps existing deployments enabled. |
 | `SPL_ORGANIZATIONS_ALLOW_CREATION` | Set to `true` to let authenticated Accounts create teams. Defaults to `false`. |
 
 The default Compose project name is `scoplen-personal`. For another independent deployment,
@@ -185,11 +186,11 @@ occupied lock.
 
 ## Allow team creation
 
-Set `SPL_ORGANIZATIONS_ALLOW_CREATION=true` in
+Set both `SPL_ORGANIZATIONS_ENABLED=true` and `SPL_ORGANIZATIONS_ALLOW_CREATION=true` in
 `deploy/.env` and run the same `up --detach --no-build` command to recreate the service with
 the new environment. Changing this policy does not require an image rebuild or a new data
 volume. Only the exact lowercase values `true` and `false` are valid. Another value stops
-server configuration validation before startup. Returning to `false` blocks new creation
+server configuration validation before startup. Setting only `SPL_ORGANIZATIONS_ALLOW_CREATION` back to `false` blocks new creation
 while preserving current membership discovery and exact creation confirmation. Team creation
 adds the Account as its initial owner without moving its Personal data or granting Operator
 access. The native team APIs include named-recipient invitations, membership administration,
