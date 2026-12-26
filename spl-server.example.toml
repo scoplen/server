@@ -22,6 +22,8 @@ trusted_proxies = []
 names = ["all"]
 
 [console]
+# Serve the standalone browser Console. See docs/architecture.md for hosted Team panels.
+enabled = true
 # Build with pnpm --dir web/console build. Relative to the process working directory.
 # Installed packages must ship this directory and configure its installed path.
 assets_dir = "web/console/dist"

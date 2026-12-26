@@ -1045,6 +1045,7 @@ export async function checkPersonalContainer(driverPath, doctorPath) {
       SCOPLEN_HTTPS_PORT: String(port),
       SCOPLEN_BIND_ADDRESS: "127.0.0.1",
       SCOPLEN_TLS_DIRECTORY: join(fixture, "tls").replaceAll("\\", "/"),
+      SPL_CONSOLE_ENABLED: "true",
       SPL_ORGANIZATIONS_ENABLED: "true",
       SPL_ORGANIZATIONS_ALLOW_CREATION: "true",
     };
@@ -1142,9 +1143,11 @@ export async function checkPersonalContainer(driverPath, doctorPath) {
     for (const value of [undefined, "true", "false", "invalid"]) {
       const rendering = { ...environment };
       if (value === undefined) {
+        delete rendering.SPL_CONSOLE_ENABLED;
         delete rendering.SPL_ORGANIZATIONS_ENABLED;
         delete rendering.SPL_ORGANIZATIONS_ALLOW_CREATION;
       } else {
+        rendering.SPL_CONSOLE_ENABLED = value;
         rendering.SPL_ORGANIZATIONS_ENABLED = value;
         rendering.SPL_ORGANIZATIONS_ALLOW_CREATION = value;
       }
@@ -1155,6 +1158,11 @@ export async function checkPersonalContainer(driverPath, doctorPath) {
         },
       );
       const rendered = JSON.parse(result.stdout).services.server.environment;
+      assert.equal(
+        rendered.SPL_CONSOLE_ENABLED,
+        value ?? "true",
+        "Compose must keep standalone Console access opt-out",
+      );
       assert.equal(
         rendered.SPL_ORGANIZATIONS_ENABLED,
         value ?? "true",

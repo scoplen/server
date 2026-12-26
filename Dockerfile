@@ -40,8 +40,8 @@ COPY --from=legacy-browser /src/web/console/.browser/ ./web/console/.browser/
 RUN pnpm --dir web/console build
 
 FROM console-dependencies AS console-source
-ADD --checksum=sha256:ff307a67b84daa5e836b5aede957a0a24740532b4542c710509f490fe30e3fd9 \
-    https://codeload.github.com/scoplen/console/tar.gz/50196cf75205bdc5a02271a70f0621a7b764c7f8 /tmp/console.tar.gz
+ADD --checksum=sha256:561a08a2f895d99ece6a1582e167a7a1cfc0b363c54d6e076befbc1bd66ee0db \
+    https://codeload.github.com/scoplen/console/tar.gz/eca4e0125e3822a4b9c411a8c7ad8a5a3677401b /tmp/console.tar.gz
 RUN tar -xzf /tmp/console.tar.gz --strip-components=1 \
     && grep -Fq '9a18602c84867a521a0d6b31d1910a68fd5c046b' scripts/sync-console-contract.mjs
 
@@ -114,6 +114,6 @@ FROM runtime-base AS runtime-legacy
 COPY --from=legacy-console /src/web/console/dist/ /app/console/
 
 FROM runtime-base AS runtime
-LABEL io.scoplen.console.revision="50196cf75205bdc5a02271a70f0621a7b764c7f8" \
+LABEL io.scoplen.console.revision="eca4e0125e3822a4b9c411a8c7ad8a5a3677401b" \
     io.scoplen.console.proto="9a18602c84867a521a0d6b31d1910a68fd5c046b"
 COPY --from=console-bundle / /app/console/

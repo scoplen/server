@@ -40,6 +40,7 @@ Run from the server repository root. Copy `deploy/.env.example` to `deploy/.env`
 | `SCOPLEN_TLS_DIRECTORY` | Absolute path of the existing private certificate directory. Required. |
 | `SCOPLEN_HTTPS_PORT` | Public HTTPS port mapped to container port 8443. Defaults to `8443`. |
 | `SCOPLEN_BIND_ADDRESS` | Host interface for the published port. Defaults to `0.0.0.0`. |
+| `SPL_CONSOLE_ENABLED` | Set `false` to remove all browser pages from a Personal deployment. Defaults to `true`. [Hosted Team panels](architecture.md#console-assets) |
 | `SPL_ORGANIZATIONS_ENABLED` | The Personal example sets `false`. Omitting it keeps existing deployments enabled. |
 | `SPL_ORGANIZATIONS_ALLOW_CREATION` | Set to `true` to let authenticated Accounts create teams. Defaults to `false`. |
 
@@ -65,7 +66,7 @@ ownership and contents. Do not replace a deployment's keys or database to work a
 
 ## Offline Console delivery and rollback
 
-The default image includes [Console 50196cf](https://github.com/scoplen/console/tree/50196cf75205bdc5a02271a70f0621a7b764c7f8).
+The default image includes [Console eca4e01](https://github.com/scoplen/console/tree/eca4e0125e3822a4b9c411a8c7ad8a5a3677401b).
 The build checks the source archive digest and typechecks against the Server API.
 No separate frontend process or connection to a public CDN is needed at runtime.
 
@@ -100,11 +101,12 @@ curl --fail --show-error https://sync.example.com:8443/readyz
 Use the configured host/port. For a private certificate authority, supply its trusted PEM with
 `--cacert`. Certificate hostname verification must remain enabled. Readiness checks the actual
 database and object store. The distroless image has no shell or curl. Configuration validation
-is not a replacement for these readiness requests. The native Console's Account entry
+is not a replacement for these readiness requests. With the default settings, the native Console's Account entry
 at `/`, Operator entries at `/setup` and `/operator`, invitations at `/join-team`
 and the hosted approval screen at `/bind-team` must also load. Without a valid
 request link, the approval screen must reject the request. Missing or invalid
-console assets return 503 independently of `/readyz`.
+console assets return 503 independently of `/readyz`. With the standalone Console
+disabled, verify that each of these top-level pages returns 404 instead.
 
 Run the read-only diagnostic command from inside the container.
 
@@ -129,6 +131,9 @@ not load Compose's `deploy/.env`. From a source checkout, run
 Reachability is established only from the machine running the command.
 
 ## First Operator session
+
+This procedure requires the standalone Console. On a managed deployment,
+use the hosting service's management controls.
 
 Read the initial setup link from the server logs in a private terminal.
 

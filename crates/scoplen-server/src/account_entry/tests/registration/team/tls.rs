@@ -45,7 +45,10 @@ impl TlsFixture {
         settings: crate::EnterpriseIdentitySettings,
         assets: &std::path::Path,
     ) -> Self {
-        Self::start_with_routes(f, settings, crate::console::router(assets, true).await).await
+        let mut config = crate::Config::default();
+        config.console.assets_dir = assets.to_owned();
+        let routes = crate::console::router(&config, true).await.expect("Console configuration");
+        Self::start_with_routes(f, settings, routes).await
     }
 
     pub(super) fn browser_endpoint(&self) -> (u16, &str) {

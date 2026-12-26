@@ -10,10 +10,14 @@ fn directory() -> std::path::PathBuf {
 }
 
 async fn fixture(directory: &Path) {
+    fixture_with_entry(directory, "<!doctype html><title>Console</title>").await;
+}
+
+async fn fixture_with_entry(directory: &Path, html: &str) {
     tokio::fs::create_dir_all(directory.join("assets")).await.expect("owned assets directory");
     let mut entries = Vec::new();
     for (path, content) in [
-        ("index.html", "<!doctype html><title>Console</title>"),
+        ("index.html", html),
         ("assets/console-a.js", "export const consoleName = 'Scoplen';"),
         ("assets/password.wasm", "manifest-listed WebAssembly fixture"),
     ] {
@@ -28,7 +32,17 @@ async fn fixture(directory: &Path) {
     .expect("manifest fixture");
 }
 
+async fn default_router(directory: &Path, api_enabled: bool) -> Router {
+    let mut config = Config::default();
+    config.console.assets_dir = directory.to_owned();
+    router(&config, api_enabled).await.expect("Console configuration")
+}
+
 async fn get(router: Router, path: &str) -> String {
+    get_with_headers(router, path, "").await
+}
+
+async fn get_with_headers(router: Router, path: &str, headers: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("owned listener");
     let address = listener.local_addr().expect("listener address");
     let server = tokio::spawn(async move {
@@ -39,7 +53,7 @@ async fn get(router: Router, path: &str) -> String {
     let mut stream = tokio::net::TcpStream::connect(address).await.expect("connect");
     stream
         .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await
@@ -55,7 +69,7 @@ async fn get(router: Router, path: &str) -> String {
 async fn real_http_serves_only_manifest_paths_with_strict_headers() {
     let root = directory();
     fixture(&root).await;
-    let router = router(&root, true).await;
+    let router = default_router(&root, true).await;
     for path in ["/", "/operator", "/setup", "/join-team", "/bind-team"] {
         let response = get(router.clone(), path).await;
         assert!(response.starts_with("HTTP/1.1 200 OK"));
@@ -85,6 +99,7 @@ async fn real_http_serves_only_manifest_paths_with_strict_headers() {
         "/assets/not-listed.js",
         "/assets/not-listed.wasm",
         "/login",
+        "/manage-team",
         "/assets/..%2Fmanifest.json",
         "/assets/%2E%2E%2Findex.html",
         "/assets/console-a.js/extra",
@@ -96,6 +111,95 @@ async fn real_http_serves_only_manifest_paths_with_strict_headers() {
         .expect("mutate fixture");
     assert!(get(router, "/").await.ends_with("<!doctype html><title>Console</title>"));
     assert_eq!(load(&root).await.err(), Some("asset integrity mismatch"));
+    tokio::fs::remove_dir_all(root).await.expect("remove owned assets");
+}
+
+#[tokio::test]
+async fn disabled_console_serves_only_a_configured_hosted_team_frame() {
+    let root = directory();
+    let mut config: Config = toml::from_str(
+        r#"
+        [console]
+        enabled = false
+        [organizations]
+        enabled = true
+        [hosted_team]
+        allocation_id = "this-team"
+        [[hosted_team.services]]
+        hosting_origin = "https://hosting.example.test"
+        enabled = true
+        generation = 1
+        credential_digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        [[hosted_team.services]]
+        hosting_origin = "https://disabled.example.test"
+        enabled = false
+        generation = 2
+    "#,
+    )
+    .expect("managed configuration");
+    config.console.assets_dir = root.clone();
+    let headers = "Sec-Fetch-Dest: iframe\r\nSec-Fetch-Mode: navigate\r\nReferer: https://hosting.example.test/\r\n";
+    fixture(&root).await;
+    let legacy = router(&config, true).await.expect("legacy bundle");
+    let unavailable = get_with_headers(legacy, "/bind-team", headers).await;
+    assert!(unavailable.starts_with("HTTP/1.1 503 Service Unavailable"));
+    assert!(!unavailable.contains("<title>Console</title>"));
+    fixture_with_entry(&root, &format!("<!doctype html>{BINDING_MARKER}")).await;
+    let panel = router(&config, true).await.expect("hosted binding");
+    for path in ["/", "/operator", "/setup", "/join-team", "/bind-team?attempt=1", "/manage-team?x"]
+    {
+        assert!(get_with_headers(panel.clone(), path, headers).await.starts_with("HTTP/1.1 404"));
+    }
+    for denied in [
+        String::new(),
+        headers.replace("iframe", "document"),
+        headers.replace("navigate", "cors"),
+        headers.replace("hosting.", "unknown."),
+        headers.replace("hosting.", "disabled."),
+        headers.replace("test/", "test.evil/"),
+        headers.replace("test/", "test/path"),
+        format!("{headers}Referer: https://other.example.test/\r\n"),
+        format!("{headers}Sec-Fetch-Dest: document\r\n"),
+    ] {
+        for path in ["/bind-team", "/manage-team"] {
+            let response = get_with_headers(panel.clone(), path, &denied).await;
+            assert!(response.starts_with("HTTP/1.1 404"));
+            assert!(response.contains("cache-control: no-store"));
+            assert!(!response.contains(BINDING_MARKER));
+        }
+    }
+    for path in ["/bind-team", "/manage-team"] {
+        let response = get_with_headers(panel.clone(), path, headers).await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains(BINDING_MARKER));
+        assert!(response.contains("frame-ancestors https://hosting.example.test;"));
+        assert!(response.contains("trusted-types scoplen-browser-worker"));
+        assert!(!response.contains("disabled.example.test"));
+    }
+    assert!(get(panel.clone(), "/assets/console-a.js").await.contains("frame-ancestors 'none'"));
+    assert!(get(panel, "/assets/unlisted.js").await.starts_with("HTTP/1.1 404"));
+    config.organizations.enabled = false;
+    let no_teams = router(&config, true).await.expect("Teams disabled");
+    config.organizations.enabled = true;
+    config.server.public_host = "hosting.example.test".into();
+    let own_origin = router(&config, true).await.expect("own origin");
+    config.hosted_team = None;
+    let personal = router(&config, true).await.expect("Personal");
+    for disabled in [no_teams, own_origin, personal] {
+        for path in [
+            "/",
+            "/operator",
+            "/setup",
+            "/join-team",
+            "/bind-team",
+            "/manage-team",
+            "/assets/console-a.js",
+        ] {
+            assert!(
+                get_with_headers(disabled.clone(), path, headers).await.starts_with("HTTP/1.1 404")
+            );
+        }
+    }
     tokio::fs::remove_dir_all(root).await.expect("remove owned assets");
 }
 
@@ -148,14 +252,17 @@ async fn missing_console_keeps_real_api_health_and_readiness_independent() {
     let mut prepared =
         crate::prepare_roles(&config, &[crate::Role::Api]).await.expect("prepare real API");
     let store = prepared.store.take().expect("SQLite store");
-    let router = crate::runtime::api_router(
+    let api = crate::runtime::api_router(
         crate::runtime::ListenerDatabase::Sqlite(Arc::new(store.clone())),
         Arc::new(prepared.object_storage.take().expect("object storage")),
         Arc::new(prepared.key_management.take().expect("KMS")),
         config.public_origin().expect("origin"),
         true,
-    )
-    .merge(router(&root.join("missing-assets"), true).await);
+    );
+    config.console.enabled = false;
+    let managed = api.clone().merge(router(&config, true).await.expect("managed configuration"));
+    assert!(get(managed.clone(), "/").await.starts_with("HTTP/1.1 404"));
+    let router = api.merge(default_router(&root.join("missing-assets"), true).await);
     for path in ["/", "/operator", "/setup", "/join-team", "/bind-team"] {
         let response = get(router.clone(), path).await;
         assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"));
@@ -164,14 +271,16 @@ async fn missing_console_keeps_real_api_health_and_readiness_independent() {
         assert!(response.contains("manifest.json"));
         assert!(!response.contains(&root.to_string_lossy().into_owned()));
     }
-    for path in ["/healthz", "/readyz", "/metrics"] {
-        assert!(get(router.clone(), path).await.starts_with("HTTP/1.1 200 OK"));
+    for service in [router, managed] {
+        for path in ["/healthz", "/readyz", "/metrics"] {
+            assert!(get(service.clone(), path).await.starts_with("HTTP/1.1 200 OK"));
+        }
+        assert!(
+            get(service, "/api/v1/auth/operator/login/options")
+                .await
+                .starts_with("HTTP/1.1 405 Method Not Allowed")
+        );
     }
-    assert!(
-        get(router, "/api/v1/auth/operator/login/options")
-            .await
-            .starts_with("HTTP/1.1 405 Method Not Allowed")
-    );
     store.pool().close().await;
     drop(store);
     drop(prepared);
@@ -219,7 +328,7 @@ async fn malformed_or_unbounded_manifests_fail_closed_and_edge_has_no_console() 
         .expect("write mutation");
         assert!(load(&root).await.is_err());
         assert!(
-            get(router(&root, true).await, "/setup")
+            get(default_router(&root, true).await, "/setup")
                 .await
                 .starts_with("HTTP/1.1 503 Service Unavailable")
         );
@@ -234,7 +343,9 @@ async fn malformed_or_unbounded_manifests_fail_closed_and_edge_has_no_console() 
         .await
         .expect("large manifest");
     assert_eq!(load(&root).await.err(), Some("asset exceeds size limit"));
-    assert!(get(router(&root, false).await, "/").await.starts_with("HTTP/1.1 404 Not Found"));
+    assert!(
+        get(default_router(&root, false).await, "/").await.starts_with("HTTP/1.1 404 Not Found")
+    );
     tokio::fs::remove_dir_all(root).await.expect("remove owned assets");
 }
 

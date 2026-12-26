@@ -104,9 +104,7 @@ impl Config {
         if let Some(value) = env_value("SPL_SERVER_DATA_DIR") {
             self.server.data_dir = PathBuf::from(value);
         }
-        if let Some(value) = env_value("SPL_CONSOLE_ASSETS_DIR") {
-            self.console.assets_dir = PathBuf::from(value);
-        }
+        self.console.apply_environment()?;
         if let Some(value) = env_value("SPL_TLS_MODE") {
             self.tls.mode = value.parse().map_err(|()| {
                 ConfigError::Invalid("SPL_TLS_MODE must be plain, files, or acme".into())
@@ -759,13 +757,29 @@ impl std::str::FromStr for TlsMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ConsoleSettings {
+    /// Serve the standalone Console. Hosted Team Owner approval can still run in its host.
+    pub enabled: bool,
     /// Manifest directory, relative to the process working directory when not absolute.
     pub assets_dir: PathBuf,
 }
 
 impl Default for ConsoleSettings {
     fn default() -> Self {
-        Self { assets_dir: PathBuf::from("web/console/dist") }
+        Self { enabled: true, assets_dir: PathBuf::from("web/console/dist") }
+    }
+}
+
+impl ConsoleSettings {
+    fn apply_environment(&mut self) -> Result<(), ConfigError> {
+        if let Some(value) = env_value("SPL_CONSOLE_ENABLED") {
+            self.enabled = value.parse().map_err(|_| {
+                ConfigError::Invalid("SPL_CONSOLE_ENABLED must be true or false".into())
+            })?;
+        }
+        if let Some(value) = env_value("SPL_CONSOLE_ASSETS_DIR") {
+            self.assets_dir = PathBuf::from(value);
+        }
+        Ok(())
     }
 }
 
@@ -1225,10 +1239,19 @@ mod tests {
     }
 
     #[test]
+    fn standalone_console_is_opt_out() {
+        assert!(Config::default().console.enabled);
+        let config: Config = toml::from_str("[console]\nenabled = false").expect("console TOML");
+        assert!(!config.console.enabled);
+        assert!(toml::from_str::<Config>("[console]\nenabled = 'no'").is_err());
+    }
+
+    #[test]
     fn console_directory_can_be_configured_without_requiring_a_frontend_build() {
         let mut config: Config = toml::from_str("[console]\nassets_dir = 'not-built-yet'\n")
             .expect("parse console settings");
         config.validate().expect("assets are checked independently of API startup");
+        assert!(config.console.enabled);
         assert_eq!(config.console.assets_dir, PathBuf::from("not-built-yet"));
         config.console.assets_dir = PathBuf::new();
         assert!(

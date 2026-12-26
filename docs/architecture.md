@@ -118,6 +118,27 @@ API and readiness checks can still succeed.
 Use the configured HTTPS origin in a browser with WebCrypto, Web Locks,
 Workers and WebAssembly. Operators also need passkey support.
 
+Standalone browser access is on by default. Set `console.enabled = false`
+or `SPL_CONSOLE_ENABLED=false` on every API replica and restart to remove
+`/`, `/setup`, `/operator` and `/join-team`. Check for HTTP 404 on these
+paths. The API, health and readiness endpoints keep their existing rules.
+Personal deployments with this setting serve no Console files.
+
+An isolated Team deployment with Organizations enabled and an active
+registered hosting service retains just two embedded pages and their
+manifest-validated assets. The host can load `/manage-team` for team
+administration and `/bind-team` for Owner approval. Use a Console build
+that supports both hosted panels. A missing or older bundle returns HTTP 503
+to eligible frames. Keep the previous compatible bundle available for rollback.
+
+Serve the parent page at its registered HTTPS origin, distinct from the
+deployment origin. Set `referrerpolicy="origin"` on the iframe and preserve
+`Referer`, `Sec-Fetch-Dest` and `Sec-Fetch-Mode` at the reverse proxy. Only
+iframe navigations from that origin without a query string can load the
+pages. Top-level visits return HTTP 404. The response restricts all frame
+ancestors to that one origin. These browser controls grant no API permissions.
+Scoplen still authenticates each user and checks current authority.
+
 ## Hosted Personal registration
 
 On a deployment reserved for grant-required Personal registrations, enable
@@ -159,8 +180,9 @@ reuse the same database for a different deployment origin or allocation. A fresh
 deployment without the profile keeps ordinary native Account and Organization flows.
 
 Select a build of the independent `scoplen/console` that implements `/bind-team` via
-`SPL_CONSOLE_ASSETS_DIR`. Start the binding in the hosting service and use its native
-Console link. Sign in with a native password Account, select the Organization you
+`SPL_CONSOLE_ASSETS_DIR`. Start the binding in the hosting service. With standalone
+access disabled, open the embedded approval panel there. Sign in with a native
+password Account, select the Organization you
 own, review the hosting service, tenant and allocation, then confirm. Return to the
 hosting service to complete the association. New browser sessions acquire
 `hosting:bind` when a registered service is enabled. Confirmation and redemption

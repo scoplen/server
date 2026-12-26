@@ -1649,7 +1649,7 @@ pub(crate) async fn run_public_listener(
         config.enterprise_identity.clone(),
         audit_verification_key,
     )
-    .merge(crate::console::router(&config.console.assets_dir, api_enabled).await)
+    .merge(crate::console::router(&config, api_enabled).await?)
     .layer(Extension(deployment_lease));
     let listener = TcpListener::bind(&address).await?;
     info!(%address, tls_mode = ?config.tls.mode, "public listener started");
